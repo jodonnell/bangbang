@@ -1,6 +1,6 @@
 # godot-template
 
-A 2D Godot 4.7 game with its rules in Rust.
+A 3D VR Godot 4.7 game with its rules in Rust: the Meta Quest 3 standalone, with a flat mouse-and-keyboard mode on the desktop.
 
 ## Start a project from the template
 
@@ -11,7 +11,7 @@ make rename NAME=my-game   # project name, Windows export name and the titles of
 make validate              # builds the extension and runs every check
 ```
 
-Then replace the sample (a square you walk around with WASD or the arrow keys): the rules in `native/core/src/game.rs`, the node in `native/godot/src/game_root.rs` and its tests in `tests/suites/game_root_tests.gd`. Delete this section, and describe the game here and at the top of `CLAUDE.md`.
+The main scene is now a 3D room with the player rig (`docs/plan.md`); the template's 2D sample is gone. Delete this section, and describe the game here and at the top of `CLAUDE.md`.
 
 ## Run
 
@@ -21,6 +21,24 @@ make validate     # every check: Rust lint and tests, GDScript format, lint and 
 make screenshots  # a frame of the main scene into build/screens/ (needs a display)
 make windows      # a Windows build, from the Mac
 ```
+
+### Flat rig
+
+Without a headset (`make run` on the Mac) the player rig takes mouse and keyboard and moves a head and two hands as a headset would (`native/godot/src/flat.rs`):
+
+| Input | Does |
+| --- | --- |
+| Click in the window | Captures the mouse (that click fires nothing); Esc releases it |
+| Mouse (captured) | Looks around; the hands follow the view, so they aim where you look |
+| W A S D | Moves the head within the 2 × 2 m play space (no locomotion in the game: this is for dodging) |
+| C (hold) | Crouches |
+| Space (hold) | Raises both hands to the face (a guard) |
+| Z / X (hold) | Punches with the left / right hand (4 m/s) |
+| Arrow keys (hold) | Moves both hands left, right, up and down |
+| Left / right mouse button (captured) | Right / left trigger |
+| Q / E (hold) | Left / right grip |
+
+The flat rig ticks 1/120 s a frame, as the headset does, so the window runs with vsync off, capped at 120 frames a second.
 
 Needs Godot 4.7.2 on the PATH, Rust 1.99.1 through rustup, and gdtoolkit 4.5.0 (`pip install gdtoolkit==4.5.0`). Saves and logs go to `user://` (on macOS, `~/Library/Application Support/Godot/app_userdata/<project name>/`).
 

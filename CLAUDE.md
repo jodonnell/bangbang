@@ -1,6 +1,6 @@
 # godot-template
 
-A 2D Godot game with its rules in Rust. Targets: macOS and Windows desktop.
+A 3D VR Godot game with its rules in Rust. Targets: the Meta Quest 3 (standalone), plus macOS and Windows desktop in flat mode.
 
 ## Rust first
 
@@ -8,14 +8,14 @@ Prefer Rust, within reason. Rust is the default home for the game, and GDScript 
 
 - Game logic, state and rules go in Rust: the simulation, the world, saving.
 - Keep `native/core` free of Godot types, so the rules stay unit-testable and portable. Godot-facing code lives in `native/godot`.
-- Node behavior with real logic goes in Rust too, as godot-rust classes (`#[derive(GodotClass)]` with `INode2D`, `IControl` and so on).
+- Node behavior with real logic goes in Rust too, as godot-rust classes (`#[derive(GodotClass)]` with `INode3D`, `IXrOrigin3D`, `IControl` and so on).
 - GDScript is fine where Rust would be awkward and buy little: thin scene glue, UI wiring, editor-tweakable presentation (animation, tweens, effects), quick experiments, the test harness (`tests/`), and tools that run inside Godot.
 - Use judgment. If logic starts growing in a GDScript file, move it into Rust.
 
 ## Layout
 
 - `native/core` (`game_core`): the game's rules and state in plain Rust, with no Godot types. Game rules live here and get unit tests here.
-- `native/godot` (`game_godot`): the GDExtension (godot-rust 0.5.5, Godot 4.7 API). It holds the Godot-facing Rust: wrappers over the core and the node classes. Classes: `GameRoot`, the main scene's node. Don't reuse a Godot class name, editor classes included (`GameView` is one): the extension then fails to register in the editor and on `--import`.
+- `native/godot` (`game_godot`): the GDExtension (godot-rust 0.5.5, Godot 4.7 API). It holds the Godot-facing Rust: wrappers over the core and the node classes. Classes: `GameRoot`, the main scene's root, which ticks once per displayed frame; `PlayerRig`, the `XROrigin3D` with the camera and hands, which samples the player's input each tick from the headset, the flat rig (mouse and keyboard) or a scripted pose source. Don't reuse a Godot class name, editor classes included (`GameView` is one): the extension then fails to register in the editor and on `--import`.
 - `scripts/`: for what little GDScript the game needs (see *Rust first*); create it when there is some. `main.tscn` is the main scene.
 - `tests/`: headless GDScript suites that exercise the extension from Godot.
 - `tools/`: build, Godot wrapper and warning gate scripts.

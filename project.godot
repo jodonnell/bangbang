@@ -54,6 +54,12 @@ window/size/mode=2
 window/stretch/mode="canvas_items"
 window/stretch/aspect="expand"
 
+[physics]
+
+; One tick per displayed frame at the Quest 3's 120 Hz. The game itself steps in GameRoot's _process,
+; by display period, not in physics ticks (native/godot/src/game_root.rs, docs/plan.md *Frame rate*).
+common/physics_ticks_per_second=120
+
 [rendering]
 
 textures/canvas_textures/default_texture_filter=0

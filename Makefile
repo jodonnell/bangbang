@@ -67,9 +67,9 @@ check-warnings: import
 test: native-lib
 	GODOT="$(GODOT)" tools/run_godot.sh tests --script res://tests/run_tests.gd
 
-## Runs the main scene headless for 120 frames.
+## Runs the main scene headless for 120 frames, the player rig playing its built-in sway.
 smoke: native-lib
-	GODOT="$(GODOT)" tools/run_godot.sh smoke --quit-after 120
+	GODOT="$(GODOT)" tools/run_godot.sh smoke --quit-after 120 -- --demo-poses
 
 ## Saves a screenshot of the main scene to build/screens/ (needs a display).
 screenshots: native-lib

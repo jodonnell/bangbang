@@ -1,3 +1,87 @@
 [gd_scene format=3]
 
+[sub_resource type="Environment" id="Environment_room"]
+background_mode = 1
+background_color = Color(0.11, 0.12, 0.14, 1)
+ambient_light_source = 2
+ambient_light_color = Color(0.55, 0.57, 0.62, 1)
+ambient_light_energy = 0.6
+
+[sub_resource type="StandardMaterial3D" id="Material_concrete"]
+shading_mode = 2
+albedo_color = Color(0.56, 0.57, 0.58, 1)
+
+[sub_resource type="StandardMaterial3D" id="Material_floor"]
+shading_mode = 2
+albedo_color = Color(0.32, 0.33, 0.35, 1)
+
+[sub_resource type="StandardMaterial3D" id="Material_cover"]
+shading_mode = 2
+albedo_color = Color(0.72, 0.6, 0.42, 1)
+
+[sub_resource type="BoxMesh" id="Mesh_floor"]
+material = SubResource("Material_floor")
+size = Vector3(8, 0.1, 8)
+
+[sub_resource type="BoxMesh" id="Mesh_wall_long"]
+material = SubResource("Material_concrete")
+size = Vector3(8, 3, 0.2)
+
+[sub_resource type="BoxMesh" id="Mesh_wall_side"]
+material = SubResource("Material_concrete")
+size = Vector3(0.2, 3, 8)
+
+[sub_resource type="BoxMesh" id="Mesh_cover"]
+material = SubResource("Material_cover")
+size = Vector3(1.2, 1, 0.5)
+
+[sub_resource type="BoxMesh" id="Mesh_table"]
+material = SubResource("Material_cover")
+size = Vector3(0.9, 0.75, 0.9)
+
 [node name="Main" type="GameRoot"]
+
+[node name="Environment" type="WorldEnvironment" parent="."]
+environment = SubResource("Environment_room")
+
+[node name="Sun" type="DirectionalLight3D" parent="."]
+transform = Transform3D(1, 0, 0, 0, 0.642788, 0.766044, 0, -0.766044, 0.642788, 0, 4, 0)
+light_energy = 0.8
+
+[node name="Room" type="Node3D" parent="."]
+
+[node name="Floor" type="MeshInstance3D" parent="Room"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -0.05, 0)
+mesh = SubResource("Mesh_floor")
+
+[node name="WallFront" type="MeshInstance3D" parent="Room"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.5, -4)
+mesh = SubResource("Mesh_wall_long")
+
+[node name="WallBack" type="MeshInstance3D" parent="Room"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.5, 4)
+mesh = SubResource("Mesh_wall_long")
+
+[node name="WallLeft" type="MeshInstance3D" parent="Room"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -4, 1.5, 0)
+mesh = SubResource("Mesh_wall_side")
+
+[node name="WallRight" type="MeshInstance3D" parent="Room"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 4, 1.5, 0)
+mesh = SubResource("Mesh_wall_side")
+
+[node name="CoverLeft" type="MeshInstance3D" parent="Room"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -1.8, 0.5, -2.2)
+mesh = SubResource("Mesh_cover")
+
+[node name="CoverRight" type="MeshInstance3D" parent="Room"]
+transform = Transform3D(0.866025, 0, 0.5, 0, 1, 0, -0.5, 0, 0.866025, 2, 0.5, -1.6)
+mesh = SubResource("Mesh_cover")
+
+[node name="Table" type="MeshInstance3D" parent="Room"]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.3, 0.375, 1.4)
+mesh = SubResource("Mesh_table")
+
+[node name="PlayerStart" type="Marker3D" parent="."]
+
+[node name="PlayerRig" type="PlayerRig" parent="."]

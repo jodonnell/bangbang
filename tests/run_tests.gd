@@ -2,10 +2,12 @@ extends SceneTree
 ## Headless test runner (`make test`). Runs every suite in SUITES, prints the check counts and
 ## exits 1 if any check failed. Suites are loaded at run time, not preloaded, so a broken suite
 ## can't stop this script from compiling. `-- --suite=res://path.gd` (repeatable) runs only those.
-## Tests stay headless and deterministic: no display, input, randomness or wall-clock time.
+## Tests stay headless and deterministic: no display, input, randomness or wall-clock time. A
+## suite may wait for frames; the runner awaits each in turn.
 
 const SUITES: Array = [
 	["game root", "res://tests/suites/game_root_tests.gd"],
+	["player rig", "res://tests/suites/player_rig_tests.gd"],
 ]
 
 
@@ -17,6 +19,9 @@ func _initialize() -> void:
 	if paths.is_empty():
 		for entry: Array in SUITES:
 			paths.append(entry[1])
+	# The root enters the tree only after _initialize returns, so nodes a suite adds would not get
+	# their ready() before this first frame.
+	await process_frame
 	var passed := 0
 	var failed := 0
 	for path: String in paths:
@@ -28,7 +33,7 @@ func _initialize() -> void:
 		var suite: TestSuite = script.new()
 		suite.root = root
 		print("== ", path)
-		suite.run()
+		await suite.run()
 		passed += suite.passed_count()
 		failed += suite.failed_count()
 	print("%d passed, %d failed" % [passed, failed])

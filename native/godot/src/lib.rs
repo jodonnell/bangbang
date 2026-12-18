@@ -1,6 +1,9 @@
 //! game_core as a GDExtension: the node classes. Game rules stay in the core.
 
+mod flat;
 mod game_root;
+mod input;
+mod player_rig;
 mod xr;
 
 // godot-rust's entry point is an unsafe trait impl; a module of its own so the allow stays local.
