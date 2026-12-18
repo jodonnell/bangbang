@@ -1083,8 +1083,9 @@ fn steps_never_grow_the_event_buffer_in_the_worst_enemy_tick() {
     assert_eq!(spawns, 4);
     // Each enemy's share: its spawn, then per transition a shot and a hit or refusal per pellet.
     assert_eq!(EVENTS_PER_ENEMY, 1 + MAX_ENEMY_STEPS * (1 + MAX_PELLETS));
-    // The enemies' share of the budget is needed: without it, this tick would not fit.
-    let without_enemies = MAX_EVENTS_PER_TICK - MAX_ACTIVE_ENEMIES * EVENTS_PER_ENEMY;
+    // The enemies' share of the budget is needed: without it (sized for any level's cap), this
+    // tick would not fit.
+    let without_enemies = MAX_EVENTS_PER_TICK - ACTIVE_ENEMY_CAPACITY * EVENTS_PER_ENEMY;
     assert!(events.len() > without_enemies, "{}", events.len());
 }
 
@@ -1307,4 +1308,104 @@ fn a_late_round_in_the_killing_tick_passes_through_the_corpse() {
             .count(),
         1
     );
+}
+
+/// The stress level with all twelve enemies in and walked to their standoffs.
+fn stress_world() -> World {
+    let stress = crate::stress::Stress::new(&LevelDesc::stress());
+    let mut world = World::new(LevelDesc::stress(), WorldTunables::default());
+    let mut events = World::new_event_buffer();
+    for _ in 0..600 {
+        world.step(&stress.input(TICK), &mut events);
+    }
+    assert_eq!(world.enemies().len(), 12);
+    assert!(world.enemies().iter().all(Enemy::is_active));
+    world
+}
+
+/// Every enemy of the stress level can be shot, the fifth onward too, with a gun in each hand (the
+/// most targets a tick has).
+#[test]
+fn every_stress_enemy_can_be_hit() {
+    let mut world = stress_world();
+    for (hand, hs) in world.hands.iter_mut().enumerate() {
+        hs.held = Some(hand);
+        world.props[hand].state = PropState::Held {
+            hand: Hand::ALL[hand],
+            grip: Vec3::ZERO,
+        };
+    }
+    let mut input = crate::stress::Stress::new(&LevelDesc::stress()).input(TICK);
+    for hand in &mut input.hands {
+        hand.grip = true;
+    }
+    let mut events = World::new_event_buffer();
+    world.step(&input, &mut events);
+    assert_eq!(
+        world.target_count,
+        2 + 2 + 2 * 12,
+        "head, torso, two held guns, twelve enemies' heads and torsos"
+    );
+    for i in 0..12 {
+        let mut w = world.clone();
+        let head = w.enemies()[i].pos + Vec3::new(0, w.tunables.enemies.head_height_mm, 0);
+        w.stress_fire(
+            head + Vec3::new(0, 0, 200),
+            Vec3::new(0, 0, -20_000),
+            Team::Player,
+        )
+        .expect("a free bullet slot");
+        let mut killed = Vec::new();
+        for _ in 0..3 {
+            w.step(&input, &mut events);
+            killed.extend(events.iter().filter_map(|e| match e {
+                Event::EnemyKilled(k) => Some(k.enemy),
+                _ => None,
+            }));
+        }
+        assert_eq!(killed, [i], "the shot at enemy {i}");
+    }
+}
+
+#[test]
+fn a_stress_respawn_keeps_to_the_active_cap() {
+    let mut world = stress_world();
+    let mut events = World::new_event_buffer();
+    world.level.max_active = Some(11);
+    assert!(world.stress_kill(0, &mut events) && world.stress_kill(5, &mut events));
+    events.clear();
+    assert!(
+        world.stress_respawn(5, &mut events),
+        "ten alive, eleven allowed"
+    );
+    assert!(!world.stress_respawn(5, &mut events), "it is alive already");
+    assert!(!world.stress_respawn(0, &mut events), "eleven alive");
+    assert!(!world.enemies()[0].is_active());
+    assert_eq!(events, [Event::EnemySpawned { enemy: 5 }], "one return");
+    assert!(world.stress_kill(1, &mut events));
+    assert!(world.stress_respawn(0, &mut events), "room again");
+}
+
+/// A returning enemy takes its own gun back, out of the player's hand, full.
+#[test]
+fn a_stress_respawn_gives_the_gun_back() {
+    let mut world = stress_world();
+    let mut events = World::new_event_buffer();
+    for i in [0, 7, 9] {
+        let gun = world.enemies()[i].gun.expect("an armed enemy");
+        assert_eq!(world.props[gun].state, PropState::Carried { enemy: i });
+        assert!(world.stress_kill(i, &mut events));
+        assert_ne!(world.props[gun].state, PropState::Carried { enemy: i });
+        world.hands[RIGHT].held = Some(gun);
+        world.props[gun].state = PropState::Held {
+            hand: Hand::Right,
+            grip: Vec3::ZERO,
+        };
+        world.props[gun].gun.shots_left = 0;
+        assert!(world.stress_respawn(i, &mut events));
+        assert_eq!(world.hands[RIGHT].held, None, "out of the hand");
+        assert_eq!(world.enemies()[i].gun, Some(gun), "its own gun");
+        assert_eq!(world.props[gun].state, PropState::Carried { enemy: i });
+        assert!(world.props[gun].gun.shots_left > 0, "loaded");
+    }
 }

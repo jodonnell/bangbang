@@ -8,7 +8,10 @@
 # entry) or the OpenXR layer (native/xr_layer: its library and its manifest; without it the game
 # runs, but its frames cost the GPU about a third more). make native-lib ANDROID=1 builds both
 # libraries first. Trimmed from pfp's tools/quest_export.sh (no Meta toolkit, baked servers or
-# release builds). GODOT names Godot (default godot); JAVA_HOME reaches Gradle.
+# release builds). GODOT names Godot (default godot); JAVA_HOME reaches Gradle. QUEST_ARGS, when
+# set, is the command line the preset must pass the app (its command_line/extra_args, which the
+# export packs into assets/_cl_): the Quest Mobile preset's renderer switch, whose loss would
+# otherwise ship a Compatibility build under the Mobile name.
 set -uo pipefail
 
 if [ $# -ne 3 ]; then
@@ -64,6 +67,11 @@ unzip -p "$apk" assets/.godot/extension_list.cfg 2> /dev/null | grep -qxF "res:/
 	missing="$missing res://$extension in assets/.godot/extension_list.cfg,"
 elf "$layer" || missing="$missing $layer (an ELF library),"
 grep -qxF "$layer_manifest" <<< "$listing" || missing="$missing $layer_manifest,"
+if [ -n "${QUEST_ARGS:-}" ]; then
+	# Each argument length-prefixed: the prefixes (unprintable for these lengths) read as spaces.
+	unzip -p "$apk" assets/_cl_ 2> /dev/null | LC_ALL=C tr -c '[:print:]' ' ' | tr -s ' ' | grep -qF -- "$QUEST_ARGS" ||
+		missing="$missing the command line '$QUEST_ARGS' in assets/_cl_,"
+fi
 if [ -n "$missing" ]; then
 	echo "quest-export: $apk lacks:${missing%,} (make native-lib ANDROID=1 builds the libraries; the preset must not exclude native/bin/ or openxr/)"
 	rm -f "$apk"

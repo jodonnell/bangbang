@@ -175,7 +175,7 @@ func _at_start() -> void:
 ## The model against the core's hit volumes (enemy.rs: a head of 0.12 m at 1.65 m, a torso capsule of
 ## 0.18 m from 0.9 to 1.4 m), and the parts that turn.
 func _automaton() -> void:
-	var node: MeshInstance3D = _world.get_node("Enemies/Enemy0")
+	var node: MeshInstance3D = _world.get_node("Views/Enemies/Enemy0")
 	var arrays := node.mesh.surface_get_arrays(0)
 	_check(node.mesh.get_surface_count() == 1, "the body is one surface")
 	var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
@@ -204,7 +204,7 @@ func _automaton() -> void:
 	_check(head_stays, "nothing of the head stands clear of it")
 	_check_near(torso_width, 0.184, 0.006, "the torso's casing is the hit capsule's")
 	_check(key > 0 and hands > 0, "the key on its back and the clock's hands turn (%d, %d)" % [key, hands])
-	_check(_world.has_node("Scenery"), "the workshop's scenery is on the walls")
+	_check(_world.has_node("Views/Scenery"), "the workshop's scenery is on the walls")
 
 
 func _pose(right: Vector3, right_basis: Basis, grip: bool, trigger: bool, left: Vector3, left_grip: bool) -> void:
@@ -656,7 +656,7 @@ func _culling_box_holds(i: int) -> void:
 	var box: AABB = info["culling"]
 	var push: Vector3 = info["push"]
 	var hit: Vector3 = info["hit"]
-	var node: MeshInstance3D = _world.get_node("Bursts/Burst%d" % i)
+	var node: MeshInstance3D = _world.get_node("Views/Bursts/Burst%d" % i)
 	_check(node.custom_aabb == box, "the view is culled by it")
 	var arrays := node.mesh.surface_get_arrays(0)
 	var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]

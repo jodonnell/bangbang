@@ -196,6 +196,11 @@ impl FlowViews {
         self.flash.set_transform(Transform3D::IDENTITY);
     }
 
+    /// Frees the flash, which the camera may hold: before the other views are freed (a new level).
+    pub(crate) fn free_flash(&mut self) {
+        self.flash.clone().free();
+    }
+
     /// Starts the death flash.
     pub(crate) fn flash(&mut self) {
         self.flash_us = Some(0);

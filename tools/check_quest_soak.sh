@@ -4,10 +4,12 @@
 # proximity state, a process flag). Each MODE plays one launch: ok (the soak ends), early (the app
 # quits without the end line), hang (it never ends), noflag (it ignores the flag file), nosoak (it
 # streams frames but refused the flag), short (a copy comes up short). Checks that the flag carries
-# the seconds and schedule, that the soak copies only its own launch's stream, exactly, and
-# overwrites nothing, that bad arguments stop it before any adb call, that it never touches the
-# guardian, and that every exit puts the proximity sensor back, removes an unread flag file and
-# stops an unfinished app. Never touches a real headset.
+# the seconds, schedule and display switches (MSAA, RES, FOVEATION, FOVEATION_DYNAMIC), that the
+# soak copies only its own launch's stream, exactly, and overwrites nothing, that it saves the
+# VrApi lines since the launch beside the stream (and carries on without them), that bad arguments
+# stop it before any adb call, that it never touches the guardian, and that every exit puts the
+# proximity sensor back, removes an unread flag file and stops an unfinished app. Never touches a
+# real headset.
 set -uo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
@@ -22,18 +24,25 @@ fail() {
 }
 limit=()
 command -v timeout > /dev/null && limit=(timeout 60)
-unset SOAK_SECONDS SOAK_SCHEDULE SOAK_TIMEOUT
+unset SOAK_SECONDS SOAK_SCHEDULE SOAK_TIMEOUT MSAA RES FOVEATION FOVEATION_DYNAMIC
 
 # The stub: one line per call in $FAKE/calls; the app's files under $FAKE/app/files. The app
 # writes its launch's stream on the second pidof poll after the launch, as a real launch takes a
 # while, so a soak that took the newest stream without the launch-time filter would find the
 # finished stale launch 900 first. FAIL_RESTORE makes the proximity sensor's restore fail;
-# STUCK_PROX makes it succeed without changing the state, which only the read-back catches.
+# STUCK_PROX makes it succeed without changing the state, which only the read-back catches. Its
+# logcat prints two VrApi lines and another tag's (none with NO_VRAPI).
 stub="$root/adb"
 cat > "$stub" << 'EOF'
 #!/usr/bin/env bash
 echo "$*" >> "$FAKE/calls"
 [ "$1" = get-state ] && { echo device; exit 0; }
+if [ "$1" = logcat ]; then
+	[ -n "${NO_VRAPI:-}" ] && exit 0
+	echo '1000.500  4242  4300 I VrApi   : FPS=120/120,Stale=0,CPU4/GPU=4/4,GPU%=0.55'
+	echo '1001.500  4242  4300 I VrApi   : FPS=119/120,Stale=1,CPU4/GPU=4/4,GPU%=0.60'
+	exit 0
+fi
 how=$1
 [ "$how" = shell ] || [ "$how" = exec-out ] || exit 1
 shift
@@ -41,6 +50,7 @@ files="$FAKE/app/files"
 # The launch's stream, as MODE has the app write it; ok, short and early then quit.
 write_launch() {
 	stream="$files/device_logs/stream_1005.jsonl"
+	mkdir -p "$files/device_logs"
 	echo '{"kind":"setup","format":1,"stages":["gt","pr","dr","rc","rg"]}' > "$stream"
 	[ "$MODE" = nosoak ] || echo '{"kind":"soak","schedule":"demo","seconds":2}' >> "$stream"
 	printf '{"f":1,"rd":0,"tk":8333,"fo":1}\n{"f":2,"rd":8333,"pd":8333,"st":1,"tk":8333,"fo":1,"gt":3,"pr":4,"dr":5,"rc":6,"rg":0}\n' >> "$stream"
@@ -53,7 +63,7 @@ write_launch() {
 	esac
 }
 case "$*" in
-"run-as $PKG sh -c 'cat > files/soak.json'") cat > "$files/soak.json"; exit ;;
+"run-as $PKG sh -c '"*) cd "$FAKE/app" && eval "exec ${*#"run-as $PKG "}" ;;
 "dumpsys vrpowermanager") echo "Virtual proximity state: $(cat "$FAKE/prox")"; echo "State: x"; exit ;;
 "dumpsys power") echo "  mWakefulness=Awake"; exit ;;
 "dumpsys vrfocus") printf ' = Window Focus =\n  Process: %s\n' "$PKG"; exit ;;
@@ -81,6 +91,13 @@ case "$*" in
 	touch "$FAKE/running"
 	exit 0 ;;
 esac
+# The connection drops whenever the soak looks for the end line: no answer.
+[ "$MODE" = noanswer ] && [[ "$*" == *kind.:.end* ]] && exit 1
+# Or once, on the look for the soak line.
+if [ -n "${DROP_SOAK:-}" ] && [[ "$*" == *kind.:.soak* ]] && [ ! -e "$FAKE/dropped" ]; then
+	touch "$FAKE/dropped"
+	exit 1
+fi
 if [ "$1" = run-as ] && [ "$2" = "$PKG" ]; then
 	shift 2
 	cd "$FAKE/app" || exit 1
@@ -107,7 +124,9 @@ run_soak() {
 	echo "$1" > "$FAKE/prox"
 	printf '{"kind":"soak"}\n{"kind":"end"}\n' > "$FAKE/app/files/device_logs/stream_900.jsonl"
 	echo mine > "$FAKE/logs/user_file.txt"
+	[ -z "${FRESH:-}" ] || rm -r "$FAKE/app/files"
 	out=$(MODE=$2 FAIL_RESTORE=${FAIL_RESTORE:-} STUCK_PROX=${STUCK_PROX:-} SOAK_SECONDS=${SOAK_SECONDS:-} SOAK_SCHEDULE=${SOAK_SCHEDULE:-} \
+		MSAA=${MSAA:-} RES=${RES:-} FOVEATION=${FOVEATION:-} FOVEATION_DYNAMIC=${FOVEATION_DYNAMIC:-} NO_VRAPI=${NO_VRAPI:-} \
 		ADB="$stub" PACKAGE="$PKG" DEVICE_LOGS="$FAKE/logs" SOAK_STREAM_FILE="$FAKE/stream.txt" \
 		SOAK_POLL=0.2 SOAK_STALL=1 SOAK_TIMEOUT=${SOAK_TIMEOUT:-20} ${limit[@]+"${limit[@]}"} bash "$here/tools/quest_soak.sh" 2>&1)
 	status=$?
@@ -134,11 +153,41 @@ ls "$FAKE/logs" | grep -q -e _900 -e '\.part$' && fail "ok: copied another launc
 [ "$(cat "$FAKE/stream.txt")" = "$FAKE/logs/stream_1005.jsonl" ] || fail "ok: the stream file names $(cat "$FAKE/stream.txt")"
 [ "$(force_stops)" = 1 ] || fail "ok: stopped the app $(force_stops) times, not once before the launch"
 grep -q "prox_close" "$FAKE/calls" || fail "ok: the proximity sensor was never switched off"
+grep -qx "logcat -d -v epoch -s VrApi -T 1000.000" "$FAKE/calls" || fail "ok: no VrApi capture since the launch: $(grep logcat "$FAKE/calls")"
+[ "$(grep -c 'VrApi.*FPS=' "$FAKE/logs/stream_1005.vrapi.log" 2> /dev/null)" = 2 ] ||
+	fail "ok: the VrApi lines are not beside the stream: $(ls "$FAKE/logs")"
+echo "$out" | grep -q "VrApi: 2 lines in $FAKE/logs/stream_1005.vrapi.log" || fail "ok: does not report the capture: $out"
+
+# 1b. Without VrApi lines the soak still stands, and leaves no empty capture.
+NO_VRAPI=1 run_soak DISABLED ok
+[ "$status" -eq 0 ] || fail "no VrApi: exited $status: $out"
+echo "$out" | grep -q "VrApi: no lines captured" || fail "no VrApi: does not say so: $out"
+ls "$FAKE/logs" | grep -q vrapi && fail "no VrApi: left a capture: $(ls "$FAKE/logs")"
+[ "$(cat "$FAKE/stream.txt")" = "$FAKE/logs/stream_1005.jsonl" ] || fail "no VrApi: no stream handed on"
 
 # 2. SOAK_SECONDS and SOAK_SCHEDULE reach the flag.
 SOAK_SECONDS=2 SOAK_SCHEDULE=demo run_soak DISABLED ok
 [ "$status" -eq 0 ] || fail "seconds: exited $status: $out"
 [ "$(cat "$FAKE/flag_seen")" = '{"seconds": 2, "schedule": "demo"}' ] || fail "seconds: the flag file held $(cat "$FAKE/flag_seen")"
+
+# 2a. A fresh install, never launched, has no files folder: the soak makes it for the flag.
+FRESH=1 run_soak DISABLED ok
+[ "$status" -eq 0 ] || fail "fresh install: exited $status: $out"
+[ "$(cat "$FAKE/flag_seen")" = '{"seconds": 60}' ] || fail "fresh install: the flag file held $(cat "$FAKE/flag_seen")"
+[ "$(cat "$FAKE/stream.txt")" = "$FAKE/logs/stream_1005.jsonl" ] || fail "fresh install: no stream handed on"
+check_restored DISABLED "fresh install"
+
+# 2b. The display switches reach the flag, foveation fixed unless FOVEATION_DYNAMIC says on.
+SOAK_SCHEDULE=stress MSAA=4 RES=1.2 FOVEATION=2 run_soak DISABLED ok
+[ "$status" -eq 0 ] || fail "switches: exited $status: $out"
+[ "$(cat "$FAKE/flag_seen")" = '{"seconds": 60, "schedule": "stress", "msaa": 4, "render_scale": 1.2, "foveation": 2, "foveation_dynamic": false}' ] ||
+	fail "switches: the flag file held $(cat "$FAKE/flag_seen")"
+MSAA=off FOVEATION=0 FOVEATION_DYNAMIC=on run_soak DISABLED ok
+[ "$(cat "$FAKE/flag_seen")" = '{"seconds": 60, "msaa": 0, "foveation": 0, "foveation_dynamic": true}' ] ||
+	fail "switches: the flag file held $(cat "$FAKE/flag_seen")"
+RES=1 FOVEATION_DYNAMIC=off run_soak DISABLED ok
+[ "$(cat "$FAKE/flag_seen")" = '{"seconds": 60, "render_scale": 1, "foveation_dynamic": false}' ] ||
+	fail "switches: the flag file held $(cat "$FAKE/flag_seen")"
 
 # 3. A file of the same name already in DEVICE_LOGS is not overwritten.
 run_soak DISABLED ok
@@ -172,6 +221,26 @@ for was in DISABLED OPEN; do
 	[ -e "$FAKE/running" ] && fail "hang from $was: the app is still running"
 	check_restored "$was" "hang from $was"
 done
+
+# 5b. adb failing on the look for the end line is no end line.
+SOAK_TIMEOUT=2 run_soak DISABLED noanswer
+[ "$status" -ne 0 ] || fail "no answer: a failed adb call passed as an end line: $out"
+echo "$out" | grep -q "no end line after 2 s" || fail "no answer: does not name the timeout: $out"
+[ -e "$FAKE/stream.txt" ] && fail "no answer: handed on a stream"
+check_restored DISABLED "no answer"
+
+# 5b2. adb failing once on the look for the soak line doesn't end a good soak.
+DROP_SOAK=1 run_soak DISABLED ok
+[ -e "$FAKE/dropped" ] || fail "dropped soak check: the stub dropped nothing"
+[ "$status" -eq 0 ] || fail "dropped soak check: a good soak exited $status: $out"
+check_restored DISABLED "dropped soak check"
+
+# 5c. A sensor found off was probably left so by an earlier run: it goes back to DISABLED, not to CLOSE, and
+# the last line says so.
+run_soak CLOSE ok
+[ "$status" -eq 0 ] || fail "found off: exited $status: $out"
+check_restored DISABLED "found off"
+echo "$out" | tail -1 | grep -q "probably left so by an earlier one" || fail "found off: the last line does not say so: $out"
 
 # 6. The app ignores the flag file: a failure, and the flag file is removed.
 run_soak DISABLED noflag
@@ -207,8 +276,31 @@ STUCK_PROX=1 run_soak DISABLED ok
 echo "$out" | grep -qF "am broadcast -a com.oculus.vrpowermanager.automation_disable" ||
 	fail "restore not read back: does not print the restore command: $out"
 
+# 10b. TERM while the app plays: stopped, the sensor back, nothing handed on.
+export FAKE="$root/fake-term"
+mkdir -p "$FAKE/app/files/device_logs" "$FAKE/logs"
+echo DISABLED > "$FAKE/prox"
+echo mine > "$FAKE/logs/user_file.txt"
+MODE=hang ADB="$stub" PACKAGE="$PKG" DEVICE_LOGS="$FAKE/logs" SOAK_STREAM_FILE="$FAKE/stream.txt" SOAK_POLL=0.2 \
+	bash "$here/tools/quest_soak.sh" > "$FAKE/out" 2>&1 &
+soak=$!
+for _ in $(seq 100); do
+	[ -e "$FAKE/running" ] && break
+	sleep 0.1
+done
+kill -TERM "$soak"
+wait "$soak"
+status=$?
+out=$(cat "$FAKE/out")
+[ "$status" = 143 ] || fail "TERM: exited $status: $out"
+[ -e "$FAKE/running" ] && fail "TERM: the app is still running"
+[ -e "$FAKE/stream.txt" ] && fail "TERM: handed on a stream"
+check_restored DISABLED TERM
+
 # 11. Bad arguments stop it before any adb call.
-for bad in SOAK_SECONDS=0 SOAK_SECONDS=x SOAK_SECONDS=86401 SOAK_SECONDS=1.5 SOAK_SCHEDULE=Bad! 'SOAK_SCHEDULE=a b'; do
+for bad in SOAK_SECONDS=0 SOAK_SECONDS=x SOAK_SECONDS=86401 SOAK_SECONDS=1.5 SOAK_SCHEDULE=Bad! 'SOAK_SCHEDULE=a b' \
+	MSAA=3 MSAA=8 MSAA=on RES=2.5 RES=0.4 RES=x RES=1.2345 RES=-1 FOVEATION=4 FOVEATION=high \
+	FOVEATION_DYNAMIC=maybe FOVEATION_DYNAMIC=1; do
 	export FAKE="$root/bad-$((runs += 1))"
 	mkdir -p "$FAKE"
 	out=$(env "$bad" MODE=ok ADB="$stub" PACKAGE="$PKG" DEVICE_LOGS="$FAKE/logs" SOAK_STREAM_FILE="$FAKE/stream.txt" \

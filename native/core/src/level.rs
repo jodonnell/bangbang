@@ -95,6 +95,9 @@ pub struct LevelDesc {
     pub doorways: Vec<Vec3>,
     /// The enemies, in any order. The world takes the first `enemy::MAX_ENEMIES`.
     pub enemies: Vec<EnemySpawn>,
+    /// How many enemies may be alive at once (clamped to 1..=`enemy::ACTIVE_ENEMY_CAPACITY`);
+    /// `None` is the game's cap, `enemy::MAX_ACTIVE_ENEMIES`. Only the stress level raises it.
+    pub max_active: Option<usize>,
 }
 
 /// The test room's (and the arena's) table: its top's height and the line its props lie along.
@@ -180,6 +183,7 @@ impl LevelDesc {
             start: None,
             doorways: Vec::new(),
             enemies: Vec::new(),
+            max_active: None,
         }
     }
 
@@ -298,6 +302,53 @@ impl LevelDesc {
             start: Some(Vec3::new(0, 1_300, -550)),
             doorways,
             enemies,
+            max_active: None,
+        }
+    }
+
+    /// A debug level for measuring (docs/plan.md *Milestones* 0, the renderer A/B; `game_core::
+    /// stress` drives it): the arena's room, cover, table and props (level-like geometry and
+    /// materials), with every enemy slot filled and all of them allowed alive at once
+    /// ([`LevelDesc::max_active`] at `enemy::MAX_ENEMIES`, against the game's 4). No start object,
+    /// so it plays at once and the player can't die (a sandbox): enemies' hits are reported, not
+    /// lethal. Twelve enemies in wave 0, each walking a short way from a doorway to a standoff in
+    /// front of the player (z -1.6 to -4.9 m, within 45° of straight ahead), so all of them are in view: eight
+    /// pistols, three shotguns and a brawler.
+    #[must_use]
+    pub fn stress() -> Self {
+        let arena = Self::arena();
+        let at = |x: i32, z: i32| Vec3::new(x, 0, z);
+        let (pistol, shotgun, fists) = (EnemyKind::Pistol, EnemyKind::Shotgun, EnemyKind::Fists);
+        // (kind, doorway, standoff): D0 front left, D1 front right, D2 left, D3 right.
+        let layout = [
+            (pistol, 0, at(-3_200, -4_900)),
+            (pistol, 0, at(-1_500, -4_700)),
+            (pistol, 0, at(-2_600, -3_400)),
+            (pistol, 1, at(3_200, -4_900)),
+            (pistol, 1, at(1_500, -4_700)),
+            (pistol, 1, at(2_600, -3_400)),
+            (pistol, 0, at(-300, -4_900)),
+            (pistol, 1, at(300, -4_400)),
+            (shotgun, 2, at(-1_800, -2_200)),
+            (shotgun, 3, at(1_800, -2_200)),
+            (shotgun, 2, at(-1_000, -1_600)),
+            (fists, 3, at(1_200, -1_600)),
+        ];
+        let enemies = layout
+            .iter()
+            .map(|&(kind, doorway, standoff)| EnemySpawn {
+                kind,
+                wave: 0,
+                delay_us: 0,
+                doorway,
+                path: vec![standoff],
+            })
+            .collect();
+        Self {
+            start: None,
+            enemies,
+            max_active: Some(crate::enemy::MAX_ENEMIES),
+            ..arena
         }
     }
 }
@@ -349,5 +400,35 @@ mod tests {
             .enemies
             .iter()
             .all(|e| e.doorway < level.doorways.len()));
+    }
+
+    #[test]
+    fn the_stress_level_fills_every_slot_in_view() {
+        let level = LevelDesc::stress();
+        let arena = LevelDesc::arena();
+        assert_eq!(level.boxes, arena.boxes, "the arena's room");
+        assert_eq!(level.box_kinds, arena.box_kinds);
+        assert_eq!(level.props, arena.props);
+        assert_eq!(level.start, None, "a sandbox: nothing ends it");
+        assert_eq!(level.enemies.len(), crate::enemy::MAX_ENEMIES);
+        assert_eq!(level.max_active, Some(crate::enemy::MAX_ENEMIES));
+        assert_eq!(arena.max_active, None);
+        assert!(level.enemies.iter().all(|e| e.wave == 0 && e.delay_us == 0));
+        for kind in [EnemyKind::Pistol, EnemyKind::Shotgun, EnemyKind::Fists] {
+            assert!(level.enemies.iter().any(|e| e.kind == kind), "{kind:?}");
+        }
+        let room = Aabb::new(Vec3::new(-4_000, 0, -5_500), Vec3::new(4_000, 3_000, 2_500));
+        for e in &level.enemies {
+            let standoff = *e.path.last().unwrap();
+            let p = standoff + Vec3::new(0, 1, 0);
+            assert!(room.contains(p), "{p:?}");
+            assert!(level.boxes.iter().all(|b| !b.contains(p)), "{p:?} in a box");
+            // In front of the player, within 45° either side of straight ahead (-z).
+            assert!(
+                standoff.z < -1_000 && standoff.x.abs() <= -standoff.z,
+                "{standoff:?}"
+            );
+            assert!(e.doorway < level.doorways.len());
+        }
     }
 }

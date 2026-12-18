@@ -4,9 +4,11 @@
 //!
 //! 1. **Input.** The rig's snapshot becomes the core's `TickInput` (`convert::snapshot_input`:
 //!    millimetres, the eyes and the neck pivot from the head, each hand's grip position and aim
-//!    directions, its buttons), or, with the bot on (`--bot`, `set_bot()`), `game_core::bot`'s
-//!    input from the world as it stands (the tick's real length kept).
-//! 2. **Step.** One `World::step` into an event buffer made once and reused.
+//!    directions, its buttons), or, with the bot on (`--bot`, `set_bot()`, the bot soak),
+//!    `game_core::bot`'s input from the world as it stands, or with the stress schedule on
+//!    (`set_stress()`, the stress soak) `game_core::stress`'s (the tick's real length kept).
+//! 2. **Step.** One `World::step` into an event buffer made once and reused; the stress schedule
+//!    then tops the caps up (bullets, kills, returns) into the same buffer.
 //! 3. **Events** go to the views (muzzle flashes, a kill's burst, the death flash, a restart),
 //!    to sound (`audio.rs`: gunshots, clicks, throws, bursts, stings, at most a few a tick) and
 //!    to haptics (one pulse a hand a tick at most, see `haptics.rs`).
@@ -34,6 +36,11 @@
 //! calls `World::restart()` directly. Either way the same world, views and rig carry on: no scene
 //! reload, no node made.
 //!
+//! **The stress level** (`set_stress(true)`: `LevelDesc::stress()`, a debug level for soaks) is a
+//! new world: the old views are freed and the new level's built and warmed, at the soak's start
+//! (load time), never in play. Its kill bursts are the `EnemyKilled` events the kill-effect view (M3b)
+//! plays; without one a killed enemy just disappears.
+//!
 //! **Warming** (docs/plan.md *Frame rate*: warm everything before the start object appears): in
 //! the first [`WARM_FRAMES`] frames (all but the last) every view (every prop and enemy mesh, a bullet, the flashes,
 //! the start object) is drawn tiny just in front of the camera, so each material and mesh is
@@ -46,8 +53,10 @@ use std::time::Instant;
 
 use game_core::bot::Bot;
 use game_core::enemy::EnemyState;
+use game_core::frame_stream::phase_code;
 use game_core::level::LevelDesc;
 use game_core::prop::{Hand, PropState};
+use game_core::stress::Stress;
 use game_core::world::{Event, Phase, World};
 use godot::classes::{
     INode3D, MeshInstance3D, MultiMeshInstance3D, Node3D, Os, RenderingServer, ShaderMaterial,
@@ -174,6 +183,8 @@ fn phase_name(phase: Phase) -> &'static str {
 /// Every view of the world, made at load.
 #[derive(Debug)]
 struct Views {
+    /// The node every view hangs under (freed with them when the level changes).
+    root: Gd<Node3D>,
     room: Gd<MeshInstance3D>,
     room_material: Gd<StandardMaterial3D>,
     bullets: BulletField,
@@ -273,6 +284,8 @@ pub(crate) struct GameWorld {
     rig: Option<Gd<PlayerRig>>,
     gauge: Option<Gauge>,
     bot: Option<Bot>,
+    /// The stress schedule, when the world is the stress level.
+    stress: Option<Stress>,
     haptics: Haptics,
     shown_phase: Option<Phase>,
     warm_left: u32,
@@ -302,6 +315,7 @@ impl INode3D for GameWorld {
             rig: None,
             gauge: None,
             bot: None,
+            stress: None,
             haptics: Haptics::new(),
             shown_phase: None,
             warm_left: WARM_FRAMES,
@@ -325,17 +339,11 @@ impl INode3D for GameWorld {
     }
 
     fn ready(&mut self) {
-        let tunables = self
-            .tunables
-            .as_ref()
-            .map_or_else(Default::default, |t| t.bind().to_core());
         self.feel = self
             .presentation
             .as_ref()
             .map_or_else(Feel::default, |p| p.bind().to_feel());
-        let world = World::new(LevelDesc::arena(), tunables);
-        self.build_views(&world);
-        self.world = Some(world);
+        self.load_level(LevelDesc::arena());
         let bot = GString::from(BOT_ARG);
         if Os::singleton().get_cmdline_user_args().contains(&bot) {
             self.set_bot(true);
@@ -346,9 +354,13 @@ impl INode3D for GameWorld {
 
 #[godot_api]
 impl GameWorld {
-    /// Hands the player's input to the bot (`game_core::bot`), or back to the rig.
+    /// Hands the player's input to the bot (`game_core::bot`), or back to the rig. The bot plays
+    /// the arena: turning it on leaves the stress level first.
     #[func]
-    fn set_bot(&mut self, on: bool) {
+    pub(crate) fn set_bot(&mut self, on: bool) {
+        if on && self.stress.is_some() {
+            self.set_stress(false);
+        }
         self.bot = match (on, self.world.as_ref()) {
             (true, Some(world)) => Some(Bot::new(world.level())),
             _ => None,
@@ -358,6 +370,29 @@ impl GameWorld {
     #[func]
     fn uses_bot(&self) -> bool {
         self.bot.is_some()
+    }
+
+    /// Swaps the world for the stress level played by the stress schedule (`game_core::stress`:
+    /// the content caps held at once), or back to the arena and the rig's input. A new world and
+    /// views (built and warmed again): for a soak's start, not for play.
+    #[func]
+    pub(crate) fn set_stress(&mut self, on: bool) {
+        if on == self.stress.is_some() {
+            return;
+        }
+        self.bot = None;
+        if on {
+            self.load_level(LevelDesc::stress());
+            self.stress = self.world.as_ref().map(|w| Stress::new(w.level()));
+        } else {
+            self.stress = None;
+            self.load_level(LevelDesc::arena());
+        }
+    }
+
+    #[func]
+    fn uses_stress(&self) -> bool {
+        self.stress.is_some()
     }
 
     /// Whether the views are still being warmed (the world doesn't step yet).
@@ -375,6 +410,9 @@ impl GameWorld {
         }
         if self.bot.is_some() {
             self.set_bot(true);
+        }
+        if self.stress.is_some() {
+            self.stress = self.world.as_ref().map(|w| Stress::new(w.level()));
         }
         self.on_restart();
         self.sync_views();
@@ -817,13 +855,47 @@ impl GameWorld {
 }
 
 impl GameWorld {
-    /// Builds the room and every view under this node. Load time only.
+    /// The level's phase as the frame stream's `ph` (`frame_stream::phase_code`), `None` before
+    /// the world exists.
+    pub(crate) fn phase_code(&self) -> Option<u8> {
+        self.world
+            .as_ref()
+            .map(|w| phase_code(w.phase(), w.wave().0))
+    }
+
+    /// A new world of `level` with the tunables resource's values, and its views (the old ones
+    /// freed), warmed again before it steps. Load time only.
+    fn load_level(&mut self, level: LevelDesc) {
+        let tunables = self
+            .tunables
+            .as_ref()
+            .map_or_else(Default::default, |t| t.bind().to_core());
+        let world = World::new(level, tunables);
+        if let Some(mut views) = self.views.take() {
+            views.audio.stop_and_settle();
+            // The flash hangs on the camera once a rig is attached, so not under the root.
+            views.flow.free_flash();
+            views.root.free();
+        }
+        self.build_views(&world);
+        self.attach_flash();
+        self.fx_us = world.now_us();
+        self.world = Some(world);
+        self.warm_left = WARM_FRAMES;
+        self.shown_phase = None;
+        self.haptics.reset();
+    }
+
+    /// Builds the room and every view under one node under this one. Load time only.
     fn build_views(&mut self, world: &World) {
         let lit = look::clockwork(false);
         let turning = look::clockwork(true);
         let glow = look::glow();
         let (room, room_material) = room::build(world.level());
-        let mut base = self.to_gd().upcast::<Node3D>();
+        let mut root = Node3D::new_alloc();
+        root.set_name("Views");
+        self.to_gd().upcast::<Node3D>().add_child(&root);
+        let mut base = root.clone();
         base.add_child(&room);
         let level = world.level();
         base.add_child(&scenery::build(level, &turning));
@@ -864,6 +936,7 @@ impl GameWorld {
         );
         let audio = Audio::new(&mut sound_root, &feel);
         self.views = Some(Views {
+            root,
             room,
             room_material,
             bullets,
@@ -892,15 +965,21 @@ impl GameWorld {
             gauge.set_visible(shown);
             self.gauge = Some(gauge);
         }
-        if let (Some(camera), Some(views)) = (rig.bind().camera_node(), self.views.as_mut()) {
-            views.flow.attach_camera(&camera);
-        }
         if rig.bind().uses_xr() {
             if let Some(interface) = crate::xr::openxr() {
                 self.haptics.use_xr(interface.upcast());
             }
         }
         self.rig = Some(rig);
+        self.attach_flash();
+    }
+
+    /// Puts the death flash on the rig's camera, once there is a rig. Load time.
+    fn attach_flash(&mut self) {
+        let camera = self.rig.as_ref().and_then(|r| r.bind().camera_node());
+        if let (Some(camera), Some(views)) = (camera, self.views.as_mut()) {
+            views.flow.attach_camera(&camera);
+        }
     }
 
     /// One tick of `tick_us` real µs with the rig's `snapshot` (see the module docs).
@@ -921,18 +1000,22 @@ impl GameWorld {
         let Some(world) = self.world.as_mut() else {
             return;
         };
-        let input = match self.bot.as_mut() {
-            Some(bot) => game_core::world::TickInput {
+        let input = match (self.stress.as_ref(), self.bot.as_mut()) {
+            (Some(stress), _) => stress.input(tick_us),
+            (None, Some(bot)) => game_core::world::TickInput {
                 tick_us,
                 ..bot.input(world)
             },
-            None => snapshot_input(snapshot, tick_us),
+            (None, None) => snapshot_input(snapshot, tick_us),
         };
         let (before, was_frozen) = (
             world.now_us(),
             matches!(world.phase(), Phase::Won | Phase::Dead),
         );
         world.step(&input, &mut self.events);
+        if let Some(stress) = self.stress.as_mut() {
+            stress.after_step(world, &mut self.events);
+        }
         self.real_us += i64::from(tick_us);
         self.steps += 1;
         // Effects time (module docs).
@@ -962,8 +1045,8 @@ impl GameWorld {
         if killed {
             self.cost.record_kill(us);
         }
-        if self.bot.is_some() {
-            self.show_bot();
+        if self.bot.is_some() || self.stress.is_some() {
+            self.show_scripted();
         }
     }
 
@@ -1146,8 +1229,9 @@ impl GameWorld {
         }
     }
 
-    /// The bot's poses on the rig: the camera at its eyes looking ahead, the gloves at its hands.
-    fn show_bot(&mut self) {
+    /// The scripted player's poses (the bot's, the stress schedule's) on the rig: the camera at its
+    /// eyes looking ahead (-z), the gloves at its hands.
+    fn show_scripted(&mut self) {
         let (Some(world), Some(rig)) = (self.world.as_ref(), self.rig.as_mut()) else {
             return;
         };

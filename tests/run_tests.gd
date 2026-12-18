@@ -11,6 +11,7 @@ const SUITES: Array = [
 	["world", "res://tests/suites/world_tests.gd"],
 	["presentation", "res://tests/suites/presentation_tests.gd"],
 	["frame stream", "res://tests/suites/frame_stream_tests.gd"],
+	["soak", "res://tests/suites/soak_tests.gd"],
 ]
 
 

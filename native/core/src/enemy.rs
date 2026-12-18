@@ -35,8 +35,14 @@ use crate::weapon::WeaponTunables;
 
 /// The most enemies a level can have (the level has 9).
 pub const MAX_ENEMIES: usize = 12;
-/// The most enemies alive (spawned and not dead) at once: a spawn waits for a free place.
+/// The most enemies alive (spawned and not dead) at once in a level that doesn't say
+/// (`LevelDesc::max_active`): a spawn waits for a free place.
 pub const MAX_ACTIVE_ENEMIES: usize = 4;
+/// The most enemies any level may have alive at once (`LevelDesc::max_active`; the stress level,
+/// `LevelDesc::stress`, raises the cap to hold every enemy at once). The world's per-tick bounds
+/// (bullet targets, the event budget) are sized for it; a level at the default cap only uses
+/// [`MAX_ACTIVE_ENEMIES`] of that room.
+pub const ACTIVE_ENEMY_CAPACITY: usize = MAX_ENEMIES;
 /// The most state transitions one enemy makes in one tick.
 pub const MAX_ENEMY_STEPS: usize = 8;
 

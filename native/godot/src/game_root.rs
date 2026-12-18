@@ -23,17 +23,24 @@
 //! priority), so a row's timings bracket the game's tick.
 //!
 //! **The soak** (`game_core::soak`): a flag file `user://soak.json` (`make quest-soak` pushes it;
-//! read and deleted at start, but not in headless runs) or `-- --soak=SECONDS[,SCHEDULE]` plays a schedule (the rig's sway
-//! for now) with the stream on, for that much display time, then writes the stream's end line and
-//! quits.
+//! read and deleted at start, but not in headless runs) or `-- --soak=SECONDS[,SCHEDULE][,KEY=VALUE...]`
+//! plays a schedule with the stream on, for that much display time, then writes the stream's end
+//! line and quits. The schedules: `bot` (the default: the bot plays the arena through in a loop,
+//! the camera at its eyes), `stress` (the stress level at the content caps) and `demo` (the rig's
+//! sway, the world at its start). The soak's display switches (MSAA, render scale, foveation)
+//! apply to this launch only, before the soak line; a setup line with the display's
+//! settings follows it. Each row carries the level's phase (`ph`), so the drops report splits late frames by
+//! where the level was.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use game_core::display::{refreshes_between, tick_length_us, DisplaySteps};
-use game_core::frame_stream::{Focus, Item, RowTally, SetupValues, SoakSummary, StreamInfo};
+use game_core::frame_stream::{
+    Focus, Item, RowTally, SetupValues, SoakSummary, StreamInfo, VrsMode,
+};
 use game_core::soak::{Schedule, SoakClock, SoakRequest};
-use godot::classes::viewport::Msaa;
+use godot::classes::viewport::{self, Msaa};
 use godot::classes::{
     DisplayServer, Engine, INode3D, Node3D, Os, ProjectSettings, RenderingServer, Time,
 };
@@ -438,6 +445,7 @@ impl GameRoot {
                 focus,
                 display_ns,
                 step,
+                phase: self.phase_code(),
             });
         }
         let tick_us = tick_length_us(
@@ -468,7 +476,13 @@ impl GameRoot {
             focus,
             display_ns,
             step,
+            phase: self.phase_code(),
         })
+    }
+
+    /// The world's phase for the stream's row (a bind and two reads; `None` without a world).
+    fn phase_code(&self) -> Option<u8> {
+        self.world.as_ref().and_then(|w| w.bind().phase_code())
     }
 
     /// Starts a soak: the stream on, the rig on the schedule, the stream's soak line. Returns
@@ -487,19 +501,42 @@ impl GameRoot {
         let Some(rig) = self.rig.as_mut() else {
             return false;
         };
-        match request.schedule {
-            Schedule::Demo => rig.bind_mut().script_demo(),
+        let mut world = self.world.clone();
+        match (request.schedule, world.as_mut()) {
+            (Schedule::Demo, _) => rig.bind_mut().script_demo(),
+            (Schedule::Bot, Some(world)) => world.bind_mut().set_bot(true),
+            (Schedule::Stress, Some(world)) => world.bind_mut().set_stress(true),
+            (_, None) => {
+                godot_warn!(
+                    "game_godot: no soak: the {} schedule needs the game world",
+                    request.schedule.name()
+                );
+                return false;
+            }
         }
+        self.apply_display(&request.display);
         if let Some(recorder) = self.recorder.as_mut() {
             recorder.push(Item::SoakStart {
                 schedule: request.schedule,
                 seconds: request.seconds,
+                display: request.display,
             });
         }
+        if !request.display.is_empty() {
+            let setup = self.setup_values();
+            if let Some(recorder) = self.recorder.as_mut() {
+                recorder.push_setup(setup);
+            }
+        }
         godot_print!(
-            "game_godot: soak: {} for {} s",
+            "game_godot: soak: {} for {} s{}",
             request.schedule.name(),
-            request.seconds
+            request.seconds,
+            if request.display.is_empty() {
+                String::new()
+            } else {
+                format!(", display switches {:?}", request.display)
+            }
         );
         self.soak = Some(Soak {
             request,
@@ -562,6 +599,42 @@ impl GameRoot {
         }
     }
 
+    /// Applies a soak's display switches for this launch (nothing is saved): MSAA on the viewport;
+    /// the render scale on OpenXR's size multiplier with a headset (Godot makes new
+    /// swapchains when the size changes; its getter only returns what was set, so the setup line
+    /// can't confirm it: look for the effect, GPU% and App ms), else on the viewport's 3D scale;
+    /// the foveation level and dynamic flag on OpenXR (none on the
+    /// desktop).
+    fn apply_display(&mut self, display: &game_core::soak::DisplayOverride) {
+        let xr = self.rig.as_ref().is_some_and(|rig| rig.bind().uses_xr());
+        let openxr = crate::xr::openxr().filter(|_| xr);
+        let mut viewport = self.base().get_viewport();
+        if let (Some(samples), Some(viewport)) = (display.msaa, viewport.as_mut()) {
+            viewport.set_msaa_3d(match samples {
+                2 => Msaa::MSAA_2X,
+                4 => Msaa::MSAA_4X,
+                _ => Msaa::DISABLED,
+            });
+        }
+        if let Some(scale) = display.render_scale() {
+            match (openxr.clone(), viewport.as_mut()) {
+                (Some(mut interface), _) => {
+                    interface.set_render_target_size_multiplier(f64::from(scale));
+                }
+                (None, Some(viewport)) => viewport.set_scaling_3d_scale(scale),
+                (None, None) => {}
+            }
+        }
+        if let Some(mut interface) = openxr {
+            if let Some(level) = display.foveation {
+                interface.set_foveation_level(i32::from(level));
+            }
+            if let Some(dynamic) = display.foveation_dynamic {
+                interface.set_foveation_dynamic(dynamic);
+            }
+        }
+    }
+
     /// Writes a new setup line when the display's refresh rate changed.
     fn check_setup(&mut self) {
         if self.recorder.is_none() {
@@ -595,6 +668,11 @@ impl GameRoot {
             Some(Msaa::MSAA_8X) => 8,
             _ => 0,
         };
+        let vrs_mode = match viewport.as_ref().map(|v| v.get_vrs_mode()) {
+            Some(viewport::VrsMode::XR) => VrsMode::Xr,
+            Some(viewport::VrsMode::TEXTURE) => VrsMode::Texture,
+            _ => VrsMode::Disabled,
+        };
         let openxr = crate::xr::openxr().filter(|_| xr);
         let render_scale = match &openxr {
             #[allow(clippy::cast_possible_truncation)] // A scale near 1.
@@ -608,6 +686,7 @@ impl GameRoot {
             render_scale,
             foveation: openxr.as_ref().map_or(0, |i| i.get_foveation_level()),
             foveation_dynamic: openxr.as_ref().is_some_and(|i| i.get_foveation_dynamic()),
+            vrs_mode,
         }
     }
 

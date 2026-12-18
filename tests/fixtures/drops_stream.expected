@@ -1,9 +1,14 @@
 stream: tests/fixtures/drops_stream.jsonl
-setup: game_godot 0.1.0 debug on Quest 3 (Android), gl_compatibility (opengl3); 120 Hz, xr true, msaa 2, render scale 1, foveation 2 (dynamic)
-soak: demo for 60 s; its end line (the app's counts, the startup grace included): 15 frames, 4 late, 1 held; stream cost 1500 ns a frame on average, 9000 ns at most; 0 rows dropped
+setup: game_godot 0.1.0 debug on Quest 3 (Android), gl_compatibility (opengl3); 120 Hz, xr true, msaa 4, render scale 1, foveation 3, vrs mode disabled (the last of 2 setup lines)
+soak: stress for 60 s (display switches: msaa 4, foveation 3, foveation_dynamic false); its end line (the app's counts, the startup grace included): 15 frames, 4 late, 1 held; stream cost 1500 ns a frame on average, 9000 ns at most; 0 rows dropped
 frames: 15 rows, 1 unreadable lines skipped; 3 in the 2 s startup grace (1 late); 12 counted after it over 0.00 min
   on time 5, late 3 (4 refreshes missed), stalled 1, held 1 (no focus), untimed 2
-  late frames a minute: 1440.05
+  late frames a minute: 1661.59 (over the timed frames' own time)
+  held without focus for 0.0 s, 13% of the time after the grace
+by phase (each frame in the phase its tick ran in):
+  wave 1         5 timed frames,     1 late (1 refreshes missed; 1200.05 a minute)
+  wave 2         1 timed frames,     1 late (2 refreshes missed; 2400.00 a minute)
+  won            3 timed frames,     1 late (1 refreshes missed; 1800.07 a minute)
 stages (µs; a row carries the frame before it): median / p97 / max over the counted frames that were not held
   gt  game tick                 11 /    5000 /    5000
   pr  rest of process          100 /    7000 /    7000
@@ -12,6 +17,18 @@ stages (µs; a row carries the frame before it): median / p97 / max over the cou
   rg  render GPU (Godot)        50 /      60 /      60
   out outside our stages      7223 /   18900 /   18900
 late frames (t: s into the stream; f: the row after the late frame; st: refreshes; the late frame's stages in µs):
-  t 2.025 f 105 st 2: gt 15 pr 120 dr 9000 rc 8000 rg 60 out 7531; biggest dr
-  t 2.067 f 108 st 3: gt 5000 pr 100 dr 1000 rc 900 rg 50 out 18900; biggest gt
-  t 2.117 f 113 st 2: gt 10 pr 7000 dr 1000 rc 900 rg 50 out 8656; biggest pr
+  t 2.025 f 105 st 2 (wave 1): gt 15 pr 120 dr 9000 rc 8000 rg 60 out 7531; biggest dr
+  t 2.067 f 108 st 3 (wave 2): gt 5000 pr 100 dr 1000 rc 900 rg 50 out 18900; biggest gt
+  t 2.117 f 113 st 2 (won): gt 10 pr 7000 dr 1000 rc 900 rg 50 out 8656; biggest pr
+vrapi: tests/fixtures/drops_stream.vrapi.log
+VrApi (the runtime's line a second): 3 lines, 2 stale frames in 1 s
+  FPS                      median 120.00, p95 120.00, min 118.00, max 120.00
+  GPU%     GPU busy (0-1)  median 0.70, p95 0.78, min 0.61, max 0.78
+  CPU%     CPU busy (0-1)  median 0.24, p95 0.25, min 0.22, max 0.25
+  App      app GPU ms      median 2.10, p95 2.40, min 1.85, max 2.40
+  CPU&GPU  ms              median 3.60, p95 4.02, min 3.18, max 4.02
+  CPU lvl                  median 4.00, p95 4.00, min 4.00, max 4.00
+  GPU lvl                  median 5.00, p95 5.00, min 4.00, max 5.00
+  CPU MHz                  median 2054.00, p95 2054.00, min 2054.00, max 2054.00
+  GPU MHz                  median 690.00, p95 690.00, min 599.00, max 690.00
+  Temp     C               median 33.50, p95 34.00, min 33.00, max 34.00
