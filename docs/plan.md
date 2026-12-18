@@ -1,0 +1,289 @@
+# Plan: a VR "time moves when you move" shooter
+
+Goal: one polished level with a few guns, solid enough to iterate on. Quality bar: the time-scale
+feel, the hands and the guns should feel finished, even if there is only one room.
+
+## Pillars
+
+1. **Time moves when you move.** World time runs at a rate set by how fast your head and hands
+   move. Standing still, bullets hang in the air. This mechanic is the game; everything else serves it.
+2. **Every bullet is readable.** Bullets are slow, visible objects with trails. You die because
+   you didn't look, never because something hit you that you couldn't see.
+3. **One hit kills, both ways.** Enemies die from one bullet, punch or thrown object. You die from
+   one bullet to the head or torso. A restart is instant.
+4. **Improvise.** Guns run dry fast. You throw the empty gun, catch an enemy's gun out of the air,
+   punch, and block bullets with what you hold.
+5. **Stand in place.** No locomotion. Enemies come to you. Fits a 2×2 m play space and avoids
+   motion sickness.
+6. **120 Hz, no dropped frames.** A hard requirement, not a polish item. It holds in the worst
+   moment of the level (most enemies, bullets and shatters at once), is measured on the headset
+   from milestone 0 on, and gates every milestone. See *Frame rate*.
+
+The mechanics are genre-standard and fine to borrow. The name, look and audio should be our own:
+pick our own palette, enemy look and win/lose presentation, not white rooms with red glass men
+and a chanted title.
+
+## Platform
+
+Decided: **Meta Quest standalone.** The Mac has no OpenXR runtime, so the headset build can't run here.
+
+- **Target: Meta Quest standalone (Android arm64).** Godot's OpenXR plus the
+  `godot_openxr_vendors` plugin, and the Rust extension cross-built for `aarch64-linux-android`
+  with the NDK. Built on the Mac, installed with `adb`.
+- **PCVR for free:** the same OpenXR code runs on Windows via Quest Link or SteamVR (`make windows`).
+- **Desktop flat mode on the Mac:** when no XR interface starts, a "flat rig" drives the same
+  player rig from mouse and keyboard (mouse looks, keys move the hands, click fires and grabs). It
+  is how `make run`, the smoke test and quick iteration work without a headset.
+
+The project starts on the `gl_compatibility` renderer, as pfp does; milestone 0 measures it against the Mobile (Vulkan) renderer before we commit (see *Milestones*).
+
+**Reuse the pipeline from `~/programming/pfp/main` (Neon Rally), which already ships to a Quest 3
+from this Mac.** Don't rebuild it from scratch. Port a trimmed-down version of:
+
+- `tools/native_godot.sh --android`: builds the Rust extension for `aarch64-linux-android` with the
+  NDK's `aarch64-linux-android29-clang` as linker and adds `android.arm64` to the `.gdextension`.
+- `make android-template` / `make openxr-vendors` (vendors plugin pinned to 5.1.0-stable with a
+  checksum) and the "Quest" export preset (Gradle build, arm64 only).
+- `tools/quest_export.sh` and `make quest-apk` / `quest-install` / `quest-log`.
+- `tools/with_headset_lock.sh`, so this project and pfp never talk to the headset over `adb` at once.
+- `openxr_action_map.tres` as a starting point for the controller bindings.
+
+Machine setup already in place: JDK 17 at `/opt/homebrew/opt/openjdk@17` (keg-only, so not on
+`PATH`; pfp passes it as `QUEST_JDK`, and Godot's editor settings already point at it), the Android
+SDK and NDK 28.1 in `~/Library/Android/sdk`, `adb` in its `platform-tools`, the Godot debug
+keystore and the Rust `aarch64-linux-android` target.
+
+## Architecture
+
+Per CLAUDE.md: rules in `native/core`, Godot-facing code in `native/godot`, GDScript only for
+presentation and glue.
+
+### Core idea: the core owns world time and everything that lives in it
+
+Don't use `Engine.time_scale`: it also slows physics ticks, timers and UI, and the player's hands
+must stay at real time. Instead:
+
+- Godot runs at real time, one physics tick per displayed frame at 120 Hz
+  (`physics_ticks_per_second=120`). Ticks follow the display's predicted time, not the wall clock
+  (see *Frame rate*).
+- Each tick, Godot hands the core the player's tracked poses (head, both hands) and button states.
+- The core computes the time scale, advances **world time** by `tick × scale`, and steps everything
+  in the world (enemies, bullets, thrown props, effects timers) by that scaled time.
+- The core returns events (shot fired, enemy killed, player hit, prop hit) and state for Godot to draw.
+
+That makes everything that matters (bullets, enemy timing, hits, deaths) deterministic and
+unit-testable, and gives us replays almost free later.
+
+### Units and determinism
+
+CLAUDE.md asks for integer state. Use fixed point in the core: positions in **millimetres**
+(`i32`), velocities in mm per second, world time in **microseconds** (`i64`), angles as
+quaternions in fixed point or derived from positions. Poses from the headset are floats and get
+quantized at the bridge. A small `fixed` math module (Vec3 of i32, dot, length via integer sqrt,
+lerp) keeps this cheap.
+
+### Collision
+
+The arena is small, so the core does its own collision rather than asking Godot:
+
+- Level geometry: a list of boxes (walls, cover, tables), exported from the level scene at load.
+- Enemies: a capsule per body part (head, torso), plus a hitbox for their gun.
+- Player: head sphere and torso capsule (hung below the head) can be hit; hands can't.
+- Bullets: swept segments per step against boxes and capsules, so nothing tunnels at any speed.
+- Held props and hands: spheres/capsules, for punches, blocking and catching.
+
+### `native/core` modules
+
+| Module | Holds |
+| --- | --- |
+| `fixed` | Fixed-point vectors and maths. |
+| `clock` | `TimeModel`: time scale from motion, smoothing, action bursts. World time. |
+| `level` | `LevelDesc` (boxes, spawn points, paths, waves) and the wave/win/lose rules. |
+| `weapon` | Gun kinds (pistol, shotgun, SMG), ammo, fire cooldown in world time, spread pattern. |
+| `bullet` | Ballistics, swept collision, who it can hurt. |
+| `prop` | Grabbable things: held, thrown (ballistic arc + spin + one bounce), resting. |
+| `enemy` | AI state machine (enter, walk to standoff, aim, fire, flinch, die), body hitboxes. |
+| `world` | `World::step(input) -> Vec<Event>`: ties it all together. |
+
+### `native/godot` classes
+
+| Class | Job |
+| --- | --- |
+| `GameRoot` (rework) | Root of the level scene. Builds the `LevelDesc` from marker nodes, owns the `World`, steps it each physics tick, routes events. |
+| `PlayerRig` | Wraps `XROrigin3D`, camera and controllers; falls back to the flat rig. Produces the per-tick input. |
+| `PlayerHand` | Grab/release, trigger, haptics, hand pose; shows the held object. |
+| `EnemyView`, `PropView` | Sync a scene instance to core state by id; play animations. |
+| `BulletField` | Draws all bullets with one `MultiMeshInstance3D` plus trails. |
+
+Avoid Godot class names (`XRHand`, `XRController`, etc.), as CLAUDE.md warns.
+
+### GDScript
+
+Shatter effects, tweens, audio bus control, the start/end screens, and the test suites.
+
+## The time model (the part to tune most)
+
+```
+motion  = max(head_speed × W_HEAD, left_hand_speed × W_HAND, right_hand_speed × W_HAND)
+target  = clamp(MIN + motion / FULL_SPEED, MIN, 1)
+scale   = approach(scale, target, fast when rising, slow when falling)
+```
+
+- Head *translation* counts and head *rotation* barely does, so you can look around to plan.
+- A small deadzone ignores tracking jitter.
+- `MIN` around 0.02 to 0.05: the world almost stops but you can still see things are alive.
+- Rising fast (about 50 ms) and falling slower (about 200 ms) makes it feel responsive without
+  strobing.
+- **Action bursts:** firing, throwing or punching gives a short burst of time (for example 80 ms
+  of world time), so actions have consequences even when you stand still.
+- All constants live in one tunables resource (`.tres`) that the bridge passes to the core, so
+  they can be tuned in the editor and on the headset without a rebuild. Add a debug gauge on the
+  wrist that shows the current scale, drawn as a bar scaled by a shader uniform, not a `Label3D`
+  (see *Frame rate*).
+
+## Content for the one level
+
+**Arena:** one small room, for example a stairwell landing, a parking garage level or a bar,
+with 3 or 4 doorways or ledges for enemies to enter from, and some waist-high cover and tables
+holding throwable props.
+
+**Guns:**
+
+- **Pistol:** 5 rounds, single shot.
+- **Shotgun:** 2 rounds, 6-pellet cone, kills at close range.
+- **SMG:** 3-round bursts, 3 bursts.
+- Empty guns don't reload: throw them. A thrown gun kills or disarms on contact.
+- Enemies drop their gun on death; it tumbles in slow motion and can be caught.
+
+**Props:** a bottle, an ashtray, a mug and a pipe or bat (melee that can deflect bullets).
+
+**Enemies:** one kind, in three variants: pistol, shotgun (has to get close) and fists (runs at
+you). They tell you before they fire (raise arm, a brief glint), so a good player always has a
+moment to react.
+
+**Flow:** you stand on a marker and grab a floating start object. Waves of enemies: 2, then 3,
+then 4 at once (9 total). Kill them all to win. A hit kills you: flash, a quick "you died", and
+grabbing the start object again restarts the level.
+
+## Feel and polish (where "really high quality" comes from)
+
+- **Hands:** physical-feeling grip with an offset per object, guns that snap to a proper grip pose,
+  and a throw that uses the average hand velocity over the last few frames (not the last frame).
+- **Haptics:** on grab, fire, empty click, hit, throw release, and a faint pulse as bullets pass close.
+- **Recoil:** visual kick on the gun model (not the hand tracking), plus muzzle flash.
+- **Audio:** an audio bus with low-pass and pitch tied to the time scale, so the world sounds
+  slowed down; a bullet whizz when one passes your head; a distinct shatter sound per kill.
+- **Kills:** the enemy breaks into precomputed fragments animated by a shader that reads world
+  time, so the shatter plays in slow motion for free and costs no physics.
+- **Bullets:** bright, emissive, with trails long enough to read their path from across the room.
+- **Visual identity:** flat shading, strong silhouettes, a two- or three-colour palette in which
+  enemies and threats stand out at once. It's cheap to render and makes threats readable.
+- **Comfort:** no camera motion the player didn't make; a seated-mode height offset.
+
+## Frame rate: 120 Hz, no dropped frames
+
+The target is the Quest 3 at 120 Hz with no late frames in play. The game asks for 120 Hz through
+OpenXR (`OpenXRInterface.display_refresh_rate`) and checks that it got it. Done means: **a full
+scripted run of the level on the headset, worst wave included, with zero late frames**, repeated
+several times. The OS can still cause a hitch now and then (system overlays, Guardian), so we count
+late frames over a soak, attribute every one, and treat any frame the game caused as a bug.
+
+### The real budget
+
+pfp's measurements (`~/programming/pfp/main/docs/FRAME_DROPS.md`, read it before writing anything
+that runs per frame) put the usable budget at **about 6 ms of CPU** a frame (scene plus render
+thread), not 8.33. At 5 ms almost no frames are late; at 7 ms 7–14% are. Aim for **4 ms
+CPU in the worst wave**, which leaves headroom. A late frame can make the next one late, so
+spikes matter more than averages.
+
+### Design rules that follow
+
+- **Nothing is created during play.** Enemies, guns, props, bullets, fragments, muzzle flashes,
+  audio players: all pooled and instanced at level load. No `instantiate()`, no `queue_free()`, no
+  allocation on a hit or a kill. Counts are fixed caps in the core (max bullets alive, max shattering
+  enemies), and the core enforces them.
+- **Warm everything before the start object appears.** Every shader, material and particle system
+  gets drawn once during loading, off-screen. The first kill, the first shot and the first shatter
+  are the classic hitches.
+- **No `Label3D` changes in play.** Changing one rebuilds its mesh (0.4–1.2 ms on the Quest, pfp's
+  most repeated cause of drops). Debug readouts and the HUD use shader-driven meshes; text only
+  on the start and end screens, changed between rounds.
+- **No mesh rebuilds.** Move things by transform; animate with shaders (shatter fragments, trails,
+  muzzle flashes read world time from a uniform).
+- **Hot paths in Rust.** The per-tick step, collision, AI and syncing of views run in Rust. One
+  bridge call a tick returns everything; views update from packed arrays, not one call per object.
+  **No GDScript runs per frame during play**: no `_process` or `_physics_process` in GDScript
+  during play, and no per-frame loops. GDScript only reacts to rare events (a kill, a death, a
+  menu) and wires scenes. pfp's drops include GDScript loops that native code later fixed
+  (message encoding about 1 µs a field, per-tick ball flight about 6 µs a tick).
+- **One tick a frame, by display time.** Step by the display's predicted time, so every frame runs
+  exactly one tick (pfp FR53: wall-clock stepping gave frames with 0 or 2 ticks and caused drops).
+- **No file or JSON work in play.** Logging and replay recording go to a worker thread.
+- **AI is cheap.** Enemies decide on a fixed cadence spread across ticks, with no pathfinding at
+  runtime: authored paths only.
+
+### GPU
+
+- Renderer: decided by measurement in milestone 0 (see below). Baked lighting, no real-time shadows (a blob shadow under enemies at most).
+- Fixed foveated rendering, dynamic on; MSAA 2× or 4× (measure both); render scale 1.0 to start.
+- Little transparency and overdraw: bullet trails are thin, additive and short; no full-screen
+  effects. The death flash is a vertex-coloured sphere around the head, not a post-process.
+- Instanced bullets and fragments (`MultiMesh`), few materials, a draw-call budget around 60 in the
+  busiest view and about 100k triangles.
+- Port pfp's `native/xr_layer`: Godot's mutable-format swapchain loses eye-buffer compression and kept
+  the memory bus 91% busy with nothing drawn (pfp `MR_GPU_PLAN.md`).
+- Set the CPU and GPU performance levels deliberately and check thermals over a 20-minute soak.
+
+### Measuring (port from pfp)
+
+- **Per-frame stream:** stage timings and late frames counted by predicted-display steps (Godot's XR
+  delta is not display time), written on a worker thread.
+- **Self-play soak:** a scripted player drives the deterministic core through the whole level on the
+  headset, unattended, including the worst wave. `make quest-soak` reports late frames a minute by
+  cause, as pfp's does.
+- **Perf gate:** `make perf-gate` compares a branch's soak against `main`'s on the headset. Run
+  before merging anything that touches per-frame code or content.
+- **Stress scene:** a debug level that spawns the caps all at once (max enemies, bullets and
+  shatters), to find the ceiling before content reaches it.
+
+## Testing
+
+- **Rust unit tests** (`native/core`): time model curves and bursts; bullets hit, miss and don't
+  tunnel at high speed; swept collision against boxes and capsules; weapon ammo and cooldown in
+  world time; enemy AI transitions; wave progression, win and lose; a full scripted fight.
+- **GDScript suites:** the level scene builds a correct `LevelDesc` from its markers; the flat rig
+  drives the world; scripted poses fire a gun and kill an enemy; restart resets state.
+- **Smoke:** the main scene runs 120 headless frames in flat mode.
+- **On headset:** a short manual checklist per milestone (feel can't be unit-tested), plus a
+  self-play soak with zero late frames caused by the game.
+
+## Milestones
+
+Each ends with `make validate` green, something playable and a headset soak with no late frames
+caused by the game.
+
+0. **Pipeline.** Port pfp's Quest pipeline (see *Platform*): `make quest-install` puts an APK with
+   the Rust extension on the headset at 120 Hz. OpenXR rig with hands visible. Flat rig on the Mac.
+   The frame stream, soak and `xr_layer` ported too, so every later milestone is measured.
+   **Renderer A/B:** build a throwaway stress scene (the content caps: about 10 enemies, 300 bullets
+   and 3 shatters at once, with level-like geometry and materials) and soak it under the Compatibility
+   renderer (OpenGL ES, what pfp uses) and the Mobile renderer (Vulkan). Compare CPU stage time
+   (scene and render thread), GPU busy and late frames, with fixed foveation on both sides. Keep
+   Compatibility unless Mobile is clearly better and stable on device. Record the result in this plan.
+1. **Find the fun.** Fixed-point maths, time model, bullets, and one turret that fires slow bullets
+   at your head. Dodge them. Tune the time model on the headset until it feels great.
+2. **Hands and guns.** Grab, fire, ammo, throw, catch. Pistol first. Bullets hit the turret.
+3. **Enemies.** Enemy AI, walking in from doorways, telegraphed shots, death shatter, dropped guns.
+4. **The level.** The arena, props, waves, start, win, death and instant restart.
+5. **Polish.** Audio, haptics, recoil, trails, visual identity. The stress scene at the caps holds
+   120 Hz with headroom.
+6. **More weapons.** Shotgun, SMG, melee props and bullet deflection.
+
+Stretch: a real-time replay of your run after a win (the deterministic core makes this a matter
+of recording inputs), more levels, hand tracking, a level-select hub.
+
+## Open questions
+
+- Setting and visual identity for the first level.
+- Should dying restart the whole level or the current wave?
+- Does punching need a minimum hand speed to kill?
