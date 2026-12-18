@@ -4,7 +4,8 @@
 //!
 //! **The lamplight is baked**: the faces that show inside the room are cut into cells, and each
 //! cell corner's colour is its surface's, lit once at load by a dim indigo night and the pools of
-//! [`LAMPS`]. No light runs in play. The material's albedo tints the whole room when the level ends
+//! [`LAMPS`], with the soft shadows the level's boxes cast in them and the dark where surfaces meet
+//! ([`Boxes`]). The wood's grain is one texture over it (`look::wood`). No light runs in play. The material's albedo tints the whole room when the level ends
 //! (`look::TINT_*`), a parameter change, not a rebuild. The geometry is exactly the level's boxes:
 //! collision and picture agree.
 
@@ -35,30 +36,131 @@ pub(crate) const LAMPS: [Vector3; 5] = [
 /// A lamp's colour and strength, and the night everywhere else.
 const LAMPLIGHT: Vector3 = Vector3::new(7.5, 3.7, 1.0);
 const NIGHT: Vector3 = Vector3::new(0.22, 0.24, 0.48);
-/// The cells the visible faces are cut into (m).
+/// The cells the visible faces are cut into (m): finer where the boxes' shadows fall (the floor, the
+/// cover and the table).
 const CELL: f32 = 0.25;
+const FINE_CELL: f32 = 0.125;
+/// Shadow rays to each lamp, spread over a bulb of this radius (m) for soft edges.
+const SHADOW_RAYS: u8 = 6;
+const BULB: f32 = 0.16;
+/// How near (m) another surface darkens the night on this one, and how much at most.
+const NEAR: f32 = 0.45;
+const NEAR_DARK: f32 = 0.75;
+/// Metres the wood texture spans along and across its planks.
+const WOOD_SPAN: (f32, f32) = (1.6, 1.0);
 /// The walls are darker below this height (m).
 const DADO: f32 = 1.0;
 
-/// The colour a box of `kind` is drawn in at `p`, before the light: boards and panels alternate a
-/// little.
-fn colour(kind: BoxKind, p: Vector3) -> Color {
-    let (base, board) = match kind {
-        BoxKind::Floor => (look::FLOOR, p.x / 0.5),
-        BoxKind::Ceiling => (look::CEILING, 0.0),
-        BoxKind::Wall if p.y < DADO => (look::WAINSCOT, (p.x + p.z) / 0.5),
-        BoxKind::Wall => (look::WALL, 0.0),
-        BoxKind::Cover => (look::COVER, p.y / 0.25),
-        BoxKind::Table => (look::TABLE, (p.z + p.y) / 0.125),
-    };
-    #[allow(clippy::cast_possible_truncation)] // Metres of a room.
-    let odd = (board.floor() as i32).rem_euclid(2) == 1;
-    let shade = if odd { 0.8 } else { 1.0 };
-    Color::from_rgb(base.r * shade, base.g * shade, base.b * shade)
+/// The colour a box of `kind` is drawn in at height `y`, before the light.
+fn colour(kind: BoxKind, y: f32) -> Color {
+    match kind {
+        BoxKind::Floor => look::FLOOR,
+        BoxKind::Ceiling => look::CEILING,
+        BoxKind::Wall if y < DADO => look::WAINSCOT,
+        BoxKind::Wall => look::WALL,
+        BoxKind::Cover => look::COVER,
+        BoxKind::Table => look::TABLE,
+    }
 }
 
-/// The light at `p` on a surface facing `normal`: the night and each lamp's pool.
-fn light(p: Vector3, normal: Vector3) -> Vector3 {
+/// Where in the wood texture `p` is, on a face of `kind` facing `normal`: planks run ahead on the
+/// floor and ceiling, upright on the walls and along the cover and the table.
+fn wood_at(kind: BoxKind, p: Vector3, normal: Vector3) -> Vector2 {
+    // The horizontal way across the face (a wall's, or a top's shorter one).
+    let side = if normal.x.abs() > 0.5 { p.z } else { p.x };
+    let (along, across) = match kind {
+        BoxKind::Floor | BoxKind::Ceiling => (p.z, p.x),
+        BoxKind::Wall => (p.y, side),
+        BoxKind::Cover | BoxKind::Table if normal.y.abs() > 0.5 => (p.x, p.z),
+        BoxKind::Cover | BoxKind::Table => (side, p.y),
+    };
+    Vector2::new(along / WOOD_SPAN.0, across / WOOD_SPAN.1)
+}
+
+/// The level's boxes (their corners, m), for the rays the baked light casts.
+#[derive(Debug)]
+pub(crate) struct Boxes(Vec<(Vector3, Vector3)>);
+
+impl Boxes {
+    pub(crate) fn new(level: &LevelDesc) -> Self {
+        Self(
+            level
+                .boxes
+                .iter()
+                .map(|a| (metres(a.min), metres(a.max)))
+                .collect(),
+        )
+    }
+
+    /// How far along `ray` (0 to 1) from `from` the first box is, if one is in the way.
+    pub(crate) fn hit(&self, from: Vector3, ray: Vector3) -> Option<f32> {
+        let mut nearest: Option<f32> = None;
+        for (min, max) in &self.0 {
+            let (mut enter, mut leave) = (0.0_f32, 1.0_f32);
+            for (at, along, lo, hi) in [
+                (from.x, ray.x, min.x, max.x),
+                (from.y, ray.y, min.y, max.y),
+                (from.z, ray.z, min.z, max.z),
+            ] {
+                if along.abs() < 1e-9 {
+                    if at <= lo || at >= hi {
+                        leave = -1.0;
+                    }
+                    continue;
+                }
+                let (a, b) = ((lo - at) / along, (hi - at) / along);
+                enter = enter.max(a.min(b));
+                leave = leave.min(a.max(b));
+            }
+            if enter < leave && nearest.is_none_or(|n| enter < n) {
+                nearest = Some(enter);
+            }
+        }
+        nearest
+    }
+
+    /// How much of `lamp` shows from `p` (0 to 1).
+    fn lamp_shows(&self, p: Vector3, lamp: Vector3) -> f32 {
+        let mut seen = 0.0;
+        for i in 0..SHADOW_RAYS {
+            let a = std::f32::consts::TAU * f32::from(i) / f32::from(SHADOW_RAYS);
+            let bulb = lamp + Vector3::new(a.cos(), 0.0, a.sin()) * BULB;
+            if self.hit(p, bulb - p).is_none() {
+                seen += 1.0;
+            }
+        }
+        seen / f32::from(SHADOW_RAYS)
+    }
+
+    /// How open the space over `p` (facing `normal`) is: 1, less what stands within [`NEAR`].
+    fn open(&self, p: Vector3, normal: Vector3) -> f32 {
+        let u = if normal.y.abs() > 0.5 {
+            Vector3::RIGHT
+        } else {
+            Vector3::UP
+        };
+        let v = normal.cross(u);
+        let mut dark = 0.0;
+        let mut rays = 0.0;
+        for (tilt, around) in [(0.4_f32, 6_u8), (1.0, 8)] {
+            for i in 0..around {
+                let a = std::f32::consts::TAU * (f32::from(i) + 0.5) / f32::from(around);
+                let out = normal * tilt.cos() + (u * a.cos() + v * a.sin()) * tilt.sin();
+                if let Some(at) = self.hit(p, out * NEAR) {
+                    dark += 1.0 - at;
+                }
+                rays += 1.0;
+            }
+        }
+        1.0 - NEAR_DARK * dark / rays
+    }
+}
+
+/// The light at `p` on a surface facing `normal`: the night and each lamp's pool, less what
+/// `boxes` keep off it.
+fn light(boxes: &Boxes, p: Vector3, normal: Vector3) -> Vector3 {
+    // Just off the surface, so it doesn't shade itself.
+    let from = p + normal * 0.01;
     let mut sum = NIGHT;
     for lamp in LAMPS {
         let d = lamp - p;
@@ -67,9 +169,12 @@ fn light(p: Vector3, normal: Vector3) -> Vector3 {
         // The shade keeps the light in a cone below it, with a soft edge.
         let cone = ((toward.y - 0.68) / 0.3).clamp(0.0, 1.0);
         let facing = normal.dot(toward).max(0.0);
-        sum += LAMPLIGHT * (cone * cone * facing / (1.0 + far * far * 0.4));
+        let strength = cone * cone * facing / (1.0 + far * far * 0.4);
+        if strength > 0.0 {
+            sum += LAMPLIGHT * (strength * boxes.lamp_shows(from, lamp));
+        }
     }
-    sum
+    sum * boxes.open(from, normal)
 }
 
 /// `base` (linear) lit by `l`, as the sRGB a [`look::baked`] vertex colour holds.
@@ -83,32 +188,52 @@ fn lit(base: Color, l: Vector3) -> Color {
 }
 
 /// One face of a box from corner `at` along `u` and `v`, facing `normal` (`u`, `v` so that their
-/// corners run clockwise seen from its front), in cells of [`CELL`] if it shows, whole if not.
-fn face(b: &mut MeshBuilder, kind: BoxKind, f: [Vector3; 3], normal: Vector3, shows: bool) {
+/// corners run clockwise seen from its front), in cells if it shows, whole and unlit if not.
+fn face(
+    b: &mut MeshBuilder,
+    boxes: &Boxes,
+    kind: BoxKind,
+    f: [Vector3; 3],
+    normal: Vector3,
+    shows: bool,
+) {
     let [at, u, v] = f;
+    let cell = match kind {
+        BoxKind::Wall | BoxKind::Ceiling => CELL,
+        BoxKind::Floor | BoxKind::Cover | BoxKind::Table => FINE_CELL,
+    };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // A room's size.
     let cells = |side: Vector3| {
         if shows {
-            ((side.length() / CELL).round() as u32).max(1)
+            ((side.length() / cell).round() as usize).max(1)
         } else {
             1
         }
     };
     let (nu, nv) = (cells(u), cells(v));
     #[allow(clippy::cast_precision_loss)] // A room's cells.
-    let point = |i: u32, j: u32| at + u * (i as f32 / nu as f32) + v * (j as f32 / nv as f32);
+    let point = |i: usize, j: usize| at + u * (i as f32 / nu as f32) + v * (j as f32 / nv as f32);
+    // Each corner's light once: up to four cells share it.
+    let lights: Vec<Vector3> = (0..=nu)
+        .flat_map(|i| (0..=nv).map(move |j| (i, j)))
+        .map(|(i, j)| {
+            if shows {
+                light(boxes, point(i, j), normal)
+            } else {
+                NIGHT
+            }
+        })
+        .collect();
     for i in 0..nu {
         for j in 0..nv {
-            let q = [
-                point(i, j),
-                point(i + 1, j),
-                point(i + 1, j + 1),
-                point(i, j + 1),
-            ];
-            let base = colour(kind, (q[0] + q[2]) / 2.0);
-            let c = q.map(|p| lit(base, light(p, normal)));
+            let corners = [(i, j), (i + 1, j), (i + 1, j + 1), (i, j + 1)];
+            let q = corners.map(|(i, j)| point(i, j));
+            let base = colour(kind, (q[0].y + q[2].y) / 2.0);
+            let c = corners.map(|(i, j)| lit(base, lights[i * (nv + 1) + j]));
+            let w = q.map(|p| wood_at(kind, p, normal));
             b.triangle_colors([q[0], q[1], q[2]], [c[0], c[1], c[2]]);
             b.triangle_colors([q[0], q[2], q[3]], [c[0], c[2], c[3]]);
+            b.set_uvs(&[w[0], w[1], w[2], w[0], w[2], w[3]]);
         }
     }
 }
@@ -116,12 +241,9 @@ fn face(b: &mut MeshBuilder, kind: BoxKind, f: [Vector3; 3], normal: Vector3, sh
 /// The room's mesh: every level box, and one panel per doorway.
 pub(crate) fn room_mesh(level: &LevelDesc) -> Gd<ArrayMesh> {
     let mut b = MeshBuilder::new();
-    let boxes: Vec<(Vector3, Vector3)> = level
-        .boxes
-        .iter()
-        .map(|a| (metres(a.min), metres(a.max)))
-        .collect();
+    let boxes = Boxes::new(level);
     let (lo, hi) = boxes
+        .0
         .iter()
         .fold((Vector3::ZERO, Vector3::ZERO), |(lo, hi), (a, b)| {
             (lo.coord_min(*a), hi.coord_max(*b))
@@ -129,7 +251,7 @@ pub(crate) fn room_mesh(level: &LevelDesc) -> Gd<ArrayMesh> {
     let inside = |p: Vector3, (a, b): (Vector3, Vector3)| {
         p.x > a.x && p.y > a.y && p.z > a.z && p.x < b.x && p.y < b.y && p.z < b.z
     };
-    for (i, &(min, max)) in boxes.iter().enumerate() {
+    for (i, &(min, max)) in boxes.0.iter().enumerate() {
         let kind = level.box_kind(i);
         let s = max - min;
         let (x, y, z) = (
@@ -148,13 +270,15 @@ pub(crate) fn room_mesh(level: &LevelDesc) -> Gd<ArrayMesh> {
         ];
         for (f, normal) in faces {
             let front = f[0] + (f[1] + f[2]) / 2.0 + normal * 0.02;
-            let shows = inside(front, (lo, hi)) && !boxes.iter().any(|b| inside(front, *b));
-            face(&mut b, kind, f, normal, shows);
+            let shows = inside(front, (lo, hi)) && !boxes.0.iter().any(|b| inside(front, *b));
+            face(&mut b, &boxes, kind, f, normal, shows);
         }
     }
     for (min, max) in door_panels(level) {
         let dark = lit(look::DOORWAY, Vector3::ONE);
         b.cuboid(min, max, Transform3D::IDENTITY, dark);
+        // One spot of the texture, clear of its seams: a doorway has no grain.
+        b.set_uvs(&[Vector2::new(0.3, 0.06); 36]);
     }
     b.commit()
 }

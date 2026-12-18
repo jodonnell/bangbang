@@ -19,7 +19,7 @@ The main scene is now a 3D room with the player rig (`docs/plan.md`); the templa
 make run          # build the Rust extension and start the game
 make run ARGS=--bot  # the same, the scripted bot playing the level (the camera at its eyes), looping
 make validate     # every check: Rust lint and tests, GDScript format, lint and warnings, suites, smoke
-make screenshots  # a frame of the main scene into build/screens/ (needs a display)
+make screenshots  # the room, the hands and the enemies into build/screens/ (needs a display)
 make windows      # a Windows build, from the Mac
 ```
 

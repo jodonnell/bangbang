@@ -1,10 +1,11 @@
-//! The workshop's scenery: slow gears and clocks on the walls, a brass frame round each doorway
+//! The workshop's scenery: slow gears and clocks on the walls, a brass frame round each doorway,
+//! a rail and a skirting along the walls, beams under the ceiling, trim on the table and the cover
 //! and a shade and bulb for each lamp (`room::LAMPS`). One mesh, one draw call, made at load;
 //! the clockwork turns in the shader on effects time (`look::clockwork`), so it nearly stops when
 //! the world does. Only drawn: it lies flat on the walls or hangs overhead, nothing collides with
 //! it. Kept dim and above head height behind the enemies, so they stand out against it.
 
-use game_core::level::LevelDesc;
+use game_core::level::{BoxKind, LevelDesc};
 use godot::classes::{MeshInstance3D, ShaderMaterial};
 use godot::prelude::*;
 
@@ -50,6 +51,17 @@ pub(crate) fn build(level: &LevelDesc, material: &Gd<ShaderMaterial>) -> Gd<Mesh
     for (min, max) in door_panels(level) {
         frame(&mut b, min, max);
     }
+    let inner = (
+        Vector3::new(left, 0.0, front),
+        Vector3::new(right, hi.y - 0.2, back),
+    );
+    rails(&mut b, inner, &door_panels(level));
+    beams(&mut b, inner);
+    for (i, a) in level.boxes.iter().enumerate() {
+        if matches!(level.box_kind(i), BoxKind::Cover | BoxKind::Table) {
+            trim(&mut b, metres(a.min), metres(a.max));
+        }
+    }
     for lamp in LAMPS {
         hanging_lamp(&mut b, lamp, hi.y - 0.2);
     }
@@ -67,12 +79,12 @@ fn clock(b: &mut MeshBuilder, t: Transform3D, radius: f32) {
     b.tube(
         (OFF_WALL, 0.0),
         (radius * 1.08, radius * 1.08),
-        20,
+        32,
         t,
         look::FRAME,
     );
     let ahead = |z: f32| t * Transform3D::new(Basis::IDENTITY, Vector3::new(0.0, 0.0, -z));
-    b.disc(radius, 20, ahead(0.004), look::WALL_DIAL);
+    b.disc(radius, 32, ahead(0.004), look::WALL_DIAL);
     let hand = |b: &mut MeshBuilder, turn: f32, from: f32, to: f32, width: f32| {
         let about = Transform3D::new(Basis::from_axis_angle(Vector3::BACK, turn), Vector3::ZERO);
         b.cuboid(
@@ -142,12 +154,126 @@ fn frame(b: &mut MeshBuilder, min: Vector3, max: Vector3) {
     );
 }
 
+/// The walls' dado rail and skirting, between the corners of the room's inside, broken at the
+/// doors.
+fn rails(b: &mut MeshBuilder, inner: (Vector3, Vector3), doors: &[(Vector3, Vector3)]) {
+    let (lo, hi) = inner;
+    // (height from, to, how far it stands off the wall)
+    for (y0, y1, out) in [(0.0, 0.12, 0.018), (0.975, 1.03, 0.028)] {
+        for (along_x, wall, inward) in [
+            (true, lo.z, 1.0),
+            (true, hi.z, -1.0),
+            (false, lo.x, 1.0),
+            (false, hi.x, -1.0),
+        ] {
+            let (from, to) = if along_x { (lo.x, hi.x) } else { (lo.z, hi.z) };
+            // This wall's doors, as spans along it.
+            let mut gaps: Vec<(f32, f32)> = doors
+                .iter()
+                .filter_map(|(a, c)| {
+                    let (near, span) = if along_x {
+                        ((a.z - wall).abs().min((c.z - wall).abs()), (a.x, c.x))
+                    } else {
+                        ((a.x - wall).abs().min((c.x - wall).abs()), (a.z, c.z))
+                    };
+                    let on_it = near < 0.05 && (span.1 - span.0) > 0.5;
+                    on_it.then_some((span.0 - FRAME, span.1 + FRAME))
+                })
+                .collect();
+            gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+            gaps.push((to, to));
+            let mut at = from;
+            for (start, end) in gaps {
+                if start > at {
+                    let (w0, w1) = (wall.min(wall + inward * out), wall.max(wall + inward * out));
+                    let (min, max) = if along_x {
+                        (Vector3::new(at, y0, w0), Vector3::new(start, y1, w1))
+                    } else {
+                        (Vector3::new(w0, y0, at), Vector3::new(w1, y1, start))
+                    };
+                    b.cuboid(min, max, Transform3D::IDENTITY, look::TRIM);
+                }
+                at = end;
+            }
+        }
+    }
+}
+
+/// Dark beams across under the ceiling.
+fn beams(b: &mut MeshBuilder, inner: (Vector3, Vector3)) {
+    let (lo, hi) = inner;
+    for z in [-4.9_f32, -3.65, -1.9, 0.3, 2.1] {
+        if z > lo.z && z < hi.z {
+            b.cuboid(
+                Vector3::new(lo.x, hi.y - 0.13, z - 0.08),
+                Vector3::new(hi.x, hi.y, z + 0.08),
+                Transform3D::IDENTITY,
+                look::BEAM,
+            );
+        }
+    }
+}
+
+/// Brass edging round a bench's or cover's top, a few millimetres proud of the box between `min`
+/// and `max`: what collides stays the box.
+fn trim(b: &mut MeshBuilder, min: Vector3, max: Vector3) {
+    const PROUD: f32 = 0.004;
+    const HIGH: f32 = 0.025;
+    let y = (max.y - HIGH, max.y + 0.0005);
+    for (a, c) in [
+        ((min.x - PROUD, min.z - PROUD), (max.x + PROUD, min.z)),
+        ((min.x - PROUD, max.z), (max.x + PROUD, max.z + PROUD)),
+        ((min.x - PROUD, min.z), (min.x, max.z)),
+        ((max.x, min.z), (max.x + PROUD, max.z)),
+    ] {
+        b.cuboid(
+            Vector3::new(a.0, y.0, a.1),
+            Vector3::new(c.0, y.1, c.1),
+            Transform3D::IDENTITY,
+            look::EDGE,
+        );
+    }
+}
+
+/// The lamps' halos: one disc a lamp, in one mesh (`look::halo` turns them to the eye).
+pub(crate) fn halos() -> Gd<MeshInstance3D> {
+    const RADIUS: f32 = 0.42;
+    const SIDES: u8 = 20;
+    let mut b = MeshBuilder::new();
+    for lamp in LAMPS {
+        b.set_custom((lamp, 0.0), (Vector3::ZERO, 0.0));
+        let at = |i: u8| {
+            let a = std::f32::consts::TAU * f32::from(i % SIDES) / f32::from(SIDES);
+            Vector3::new(a.cos(), a.sin(), 0.0) * RADIUS
+        };
+        for i in 0..SIDES {
+            b.triangle_colors(
+                [Vector3::ZERO, at(i), at(i + 1)],
+                [Color::WHITE, Color::BLACK, Color::BLACK],
+            );
+        }
+    }
+    let mut node = MeshInstance3D::new_alloc();
+    node.set_name("Halos");
+    node.set_mesh(&b.commit_custom());
+    node.set_material_override(&look::halo());
+    // The shader puts the discs at the lamps: the mesh's own box is round the origin.
+    let (lo, hi) = LAMPS.iter().fold((LAMPS[0], LAMPS[0]), |(lo, hi), at| {
+        (lo.coord_min(*at), hi.coord_max(*at))
+    });
+    node.set_custom_aabb(Aabb::new(lo, hi - lo).grow(RADIUS));
+    node.set_cast_shadows_setting(godot::classes::geometry_instance_3d::ShadowCastingSetting::OFF);
+    node
+}
+
 /// A lamp with its bulb at `at`, hanging from the ceiling at height `ceiling`.
 fn hanging_lamp(b: &mut MeshBuilder, at: Vector3, ceiling: f32) {
     // A tube runs along its local -z: here, up.
     let up = Basis::from_cols(Vector3::RIGHT, Vector3::BACK, Vector3::DOWN);
     let t = Transform3D::new(up, at);
-    b.tube((-0.02, -0.16), (0.2, 0.05), 10, t, look::LAMP_SHADE);
+    b.tube((-0.02, -0.14), (0.2, 0.06), 20, t, look::LAMP_SHADE);
+    b.tube((-0.14, -0.19), (0.035, 0.025), 10, t, look::FRAME);
+    b.tube((-0.012, -0.024), (0.204, 0.204), 20, t, look::FRAME);
     b.tube(
         (-0.16, -(ceiling - at.y)),
         (0.008, 0.008),
@@ -156,6 +282,6 @@ fn hanging_lamp(b: &mut MeshBuilder, at: Vector3, ceiling: f32) {
         look::GEAR_HUB,
     );
     b.glow();
-    b.sphere(at, 0.055, 4, 8, look::LAMP_BULB);
+    b.sphere(at, 0.055, 6, 12, look::LAMP_BULB);
     b.spin(Vector3::ZERO, Vector3::UP, 0.0);
 }

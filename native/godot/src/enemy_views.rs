@@ -18,6 +18,9 @@
 //!   that fills the clock face from its middle to its rim over the telegraph, full as it fires; and
 //!   a glint just past the gun's own muzzle (the core's weapon data, for any gun) growing from [`Feel::glint_start_m`] to [`Feel::glint_end_m`].
 //!
+//! - **Its shadow** (a child node): a soft dark disc on the floor, so it stands on it. It moves
+//!   with the body, at no call of its own.
+//!
 //! The pose is a function of the core's state and the time in it in **world time**
 //! ([`ArmRig::pose`]), so it slows with the world. The arm and lights are set only when the pose
 //! changes (every tick while aiming, firing or winding up; never for one walking). No GDScript.
@@ -45,6 +48,10 @@ const FACE_RADIUS: f32 = 0.82;
 const LIGHT_START: f32 = 0.25;
 /// The glint sits this far (m) past the end of the gun's barrel, on its line.
 const GLINT_PAST: f32 = 0.02;
+/// The shadow's radius (m), how dark its middle is, and how far over the floor it lies (m).
+const SHADOW_RADIUS: f32 = 0.42;
+const SHADOW_DARK: f32 = 0.72;
+const SHADOW_UP: f32 = 0.008;
 /// How fast the key and the clock's minute hand turn (rad a second of world time).
 const KEY_RATE: f32 = 2.6;
 const HAND_RATE: f32 = 1.5;
@@ -187,11 +194,11 @@ pub(crate) fn clock_face(b: &mut MeshBuilder, at: Vector3, radius: f32, turning:
     b.tube(
         (0.03, 0.0),
         (radius, radius),
-        14,
+        24,
         place(0.0),
         look::BRASS_DARK,
     );
-    b.disc(radius * 0.88, 14, place(0.002), look::DIAL);
+    b.disc(radius * 0.88, 24, place(0.002), look::DIAL);
     let hand = |b: &mut MeshBuilder, turn: f32, from: f32, to: f32, width: f32| {
         let about = Basis::from_axis_angle(Vector3::BACK, turn);
         b.cuboid(
@@ -233,9 +240,9 @@ pub(crate) fn body_mesh(t: &EnemyTunables) -> MeshBuilder {
     for side in [-1.0, 1.0] {
         let x = side * torso_r * 0.52;
         let leg = Transform3D::new(up, Vector3::new(x, 0.0, 0.0));
-        b.tube((-0.06, -0.46), (0.05, 0.062), 6, leg, look::BRASS_DARK);
-        b.tube((-0.44, -hip), (0.045, 0.07), 6, leg, look::BRASS);
-        b.sphere(Vector3::new(x, 0.46, 0.0), 0.066, 3, 6, look::ENAMEL);
+        b.tube((-0.06, -0.46), (0.05, 0.062), 10, leg, look::BRASS_DARK);
+        b.tube((-0.44, -hip), (0.045, 0.07), 10, leg, look::BRASS);
+        b.sphere(Vector3::new(x, 0.46, 0.0), 0.066, 6, 10, look::ENAMEL);
         b.block(
             Vector3::new(x, 0.04, -0.04),
             Vector3::new(0.11, 0.08, 0.24),
@@ -248,7 +255,7 @@ pub(crate) fn body_mesh(t: &EnemyTunables) -> MeshBuilder {
         Vector3::new(0.0, hip, 0.0),
         Vector3::new(0.0, top, 0.0),
         torso_r,
-        10,
+        18,
         look::BRASS,
     );
     let middle = (hip + top) / 2.0;
@@ -286,7 +293,7 @@ pub(crate) fn body_mesh(t: &EnemyTunables) -> MeshBuilder {
     b.tube(
         (torso_r + 0.12, torso_r - 0.02),
         (0.018, 0.018),
-        6,
+        8,
         at(0.0),
         look::SPRING,
     );
@@ -301,7 +308,7 @@ pub(crate) fn body_mesh(t: &EnemyTunables) -> MeshBuilder {
         b.tube(
             (0.014, -0.014),
             (0.075, 0.075),
-            8,
+            16,
             Transform3D::new(Basis::IDENTITY, lobe),
             look::SPRING,
         );
@@ -314,33 +321,33 @@ pub(crate) fn body_mesh(t: &EnemyTunables) -> MeshBuilder {
 /// shoulder, a brass tube each side of the elbow, a dark fist.
 fn arm(b: &mut MeshBuilder, length: f32, t: Transform3D) {
     let elbow = length * 0.48;
-    b.sphere(t.origin, ARM_RADIUS * 1.6, 4, 8, look::ENAMEL);
+    b.sphere(t.origin, ARM_RADIUS * 1.6, 6, 12, look::ENAMEL);
     b.tube(
         (0.0, -elbow),
         (ARM_RADIUS, ARM_RADIUS * 0.8),
-        6,
+        10,
         t,
         look::BRASS,
     );
     b.sphere(
         t * Vector3::new(0.0, 0.0, -elbow),
         ARM_RADIUS * 1.15,
-        3,
         6,
+        10,
         look::BRASS_DARK,
     );
     b.tube(
         (-elbow, -length),
         (ARM_RADIUS * 0.8, ARM_RADIUS),
-        6,
+        10,
         t,
         look::BRASS,
     );
     b.sphere(
         t * Vector3::new(0.0, 0.0, -length),
         ARM_RADIUS * 1.1,
-        3,
         6,
+        10,
         look::BRASS_DARK,
     );
 }
@@ -365,7 +372,28 @@ fn glint_mesh() -> Gd<ArrayMesh> {
 /// The clock face's amber light: a disc of radius 1 facing -z (scaled to its size).
 fn face_light_mesh() -> Gd<ArrayMesh> {
     let mut b = MeshBuilder::new();
-    b.disc(1.0, 14, Transform3D::IDENTITY, look::AMBER);
+    b.disc(1.0, 24, Transform3D::IDENTITY, look::AMBER);
+    b.commit()
+}
+
+/// The shadow: dark in the middle, clear at the rim, facing up.
+fn shadow_mesh() -> Gd<ArrayMesh> {
+    const SIDES: u8 = 16;
+    let mut b = MeshBuilder::new();
+    let shade = |part: f32| Color::from_rgba(0.01, 0.005, 0.03, SHADOW_DARK * part);
+    let at = |i: u8, r: f32| {
+        let a = std::f32::consts::TAU * f32::from(i % SIDES) / f32::from(SIDES);
+        Vector3::new(a.cos() * r, SHADOW_UP, a.sin() * r)
+    };
+    let (middle, rim) = (SHADOW_RADIUS * 0.4, SHADOW_RADIUS);
+    for i in 0..SIDES {
+        let (a, c) = (at(i, middle), at(i + 1, middle));
+        let (d, e) = (at(i, rim), at(i + 1, rim));
+        let (dark, half, clear) = (shade(1.0), shade(0.75), shade(0.0));
+        b.triangle_colors([Vector3::UP * SHADOW_UP, a, c], [dark, half, half]);
+        b.triangle_colors([a, d, e], [half, clear, clear]);
+        b.triangle_colors([a, e, c], [half, clear, half]);
+    }
     b.commit()
 }
 
@@ -404,6 +432,7 @@ impl EnemyViews {
         let arm_mesh = arm_builder.commit_custom();
         let glint = glint_mesh();
         let light = face_light_mesh();
+        let (shade, shade_material) = (shadow_mesh(), look::shadow().upcast::<Material>());
         let (material, glow) = (
             material.clone().upcast::<Material>(),
             glow.clone().upcast::<Material>(),
@@ -441,6 +470,7 @@ impl EnemyViews {
             let mut l = make("FaceLight", &light, &glow);
             l.set_visible(false);
             node.add_child(&l);
+            node.add_child(&make("Shadow", &shade, &shade_material));
             parent.add_child(&node);
             nodes.push(node);
             arms.push(a);

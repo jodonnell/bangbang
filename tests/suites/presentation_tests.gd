@@ -197,7 +197,8 @@ func _automaton() -> void:
 		elif v.y > 1.6:
 			head_width = maxf(head_width, absf(v.x))
 			head_stays = head_stays and v.distance_to(Vector3(0, 1.65, 0)) < 0.135
-		elif v.y > 0.95 and v.y < 1.35 and absf(v.x) < 0.19:
+		elif v.y > 0.95 and v.y < 1.35 and absf(v.x) < 0.15:
+			# Short of the arm.
 			torso_width = maxf(torso_width, Vector2(v.x, v.z).length())
 	_check_near(top, 1.77, 0.005, "the head's top is the hit sphere's")
 	_check_near(head_width, 0.12, 0.01, "as wide as it")

@@ -25,23 +25,31 @@ use crate::look::{self, shader_material};
 use crate::mesh::MeshBuilder;
 use crate::presentation::Feel;
 
+/// After `look::LIGHT`.
 const START_SHADER: &str = r"
-shader_type spatial;
-render_mode unshaded;
-
 // 1 after a win: bigger and brighter.
 uniform float celebrate = 0.0;
 
+varying vec3 world_normal;
+varying vec3 to_eye;
+
 void vertex() {
 	float a = TIME * 1.3;
-	VERTEX.xz = mat2(vec2(cos(a), sin(a)), vec2(-sin(a), cos(a))) * VERTEX.xz;
+	mat2 about = mat2(vec2(cos(a), sin(a)), vec2(-sin(a), cos(a)));
+	VERTEX.xz = about * VERTEX.xz;
+	vec3 n = NORMAL;
+	n.xz = about * n.xz;
 	VERTEX *= 1.0 + 0.06 * sin(TIME * 3.0) + 0.3 * celebrate;
 	VERTEX.y += 0.02 * sin(TIME * 2.0);
+	world_normal = mat3(MODEL_MATRIX) * n;
+	to_eye = CAMERA_POSITION_WORLD - (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
 
 void fragment() {
 	float pulse = 0.8 + 0.2 * sin(TIME * 3.0);
-	ALBEDO = COLOR.rgb * pulse + vec3(0.35) * celebrate;
+	// Half its own light, so it shows in the dark, half the lamps'.
+	vec3 lit = finish(COLOR, normalize(world_normal), normalize(to_eye));
+	ALBEDO = (COLOR.rgb * 0.45 + lit * 0.75) * pulse + vec3(0.35) * celebrate;
 }
 ";
 
@@ -106,7 +114,10 @@ impl FlowViews {
     ) -> Self {
         let mut b = MeshBuilder::new();
         winding_key(&mut b, radius);
-        let start_material = shader_material(START_SHADER);
+        let start_material = shader_material(&format!(
+            "shader_type spatial;\nrender_mode unshaded;\n{}{START_SHADER}",
+            look::LIGHT
+        ));
         let mut start = MeshInstance3D::new_alloc();
         start.set_name("StartObject");
         start.set_mesh(&b.commit());
@@ -302,28 +313,40 @@ impl FlowViews {
 
 /// A winding key standing upright in a sphere of `radius`: two round lobes, a stem and its bit.
 fn winding_key(b: &mut MeshBuilder, radius: f32) {
-    let dark = look::START * 0.55;
-    let r = radius * 0.44;
     for side in [-1.0, 1.0] {
-        let at = Vector3::new(side * r * 0.95, radius * 0.42, 0.0);
-        let t = Transform3D::new(Basis::IDENTITY, at);
-        b.tube((0.016, -0.016), (r, r), 12, t, look::START);
-        b.tube((0.018, -0.018), (r * 0.45, r * 0.45), 10, t, dark);
+        let bow = Vector3::new(side * radius * 0.42, radius * 0.45, 0.0);
+        b.hoop(
+            (radius * 0.34, radius * 0.11),
+            (0.0, std::f32::consts::TAU),
+            28,
+            Transform3D::new(Basis::IDENTITY, bow),
+            look::START,
+        );
     }
     // A tube runs along its local -z: here, up.
     let up = Basis::from_cols(Vector3::RIGHT, Vector3::BACK, Vector3::DOWN);
     let stem = Transform3D::new(up, Vector3::ZERO);
     b.tube(
-        (radius, -radius * 0.4),
-        (radius * 0.16, radius * 0.16),
-        8,
+        (radius, -radius * 0.45),
+        (radius * 0.13, radius * 0.13),
+        14,
         stem,
         look::START,
     );
+    for (low, high) in [(-0.02, 0.10), (0.16, 0.22), (0.94, 1.02)] {
+        let collar = (radius * 0.19, radius * 0.19);
+        b.tube((radius * high, radius * low), collar, 14, stem, look::START);
+    }
     b.block(
         Vector3::new(radius * 0.22, -radius * 0.72, 0.0),
-        Vector3::new(radius * 0.4, radius * 0.3, 0.02),
+        Vector3::new(radius * 0.36, radius * 0.1, 0.016),
         Basis::IDENTITY,
-        dark,
+        look::START,
+    );
+    b.block(
+        Vector3::new(radius * 0.18, -radius * 0.88, 0.0),
+        Vector3::new(radius * 0.28, radius * 0.1, 0.016),
+        Basis::IDENTITY,
+        look::START,
     );
 }

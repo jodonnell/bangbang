@@ -27,7 +27,8 @@ windows: native-lib
 	@RUSTUP_BIN="$(RUSTUP_BIN)" GODOT="$(GODOT)" tools/export_windows.sh
 
 ## Builds the Rust GDExtension into native/bin/ and imports the project once. The extension is listed
-## before that import: Godot 4.7.2 crashes (signal 11) at the end of an import that discovers it.
+## before that import (Godot 4.7.2 crashes, signal 11, at the end of an import that discovers it). It
+## imports again when a committed asset hasn't been (one pulled since).
 ## ANDROID=1 also builds it and the OpenXR layer (native/xr_layer) for the Quest (Android arm64).
 ANDROID ?=
 native-lib:
@@ -36,9 +37,12 @@ native-lib:
 		mkdir -p .godot \
 		&& echo "res://native/bin/game.gdextension" >> .godot/extension_list.cfg \
 		&& GODOT="$(GODOT)" tools/run_godot.sh native-import --import; }
+	@for file in $$(sed -n 's|^path="res://\(.*\)"$$|\1|p' $$(git ls-files 'assets/*.import')); do \
+		[ -e "$$file" ] || { GODOT="$(GODOT)" tools/run_godot.sh native-import --import; break; }; \
+	done
 
 native-test:
-	$(NATIVE_CARGO) test --locked --quiet -p game_core -p game_xr_layer
+	$(NATIVE_CARGO) test --locked --quiet -p game_core -p game_xr_layer -p game_godot
 
 native-lint:
 	$(NATIVE_CARGO) fmt --all --check \

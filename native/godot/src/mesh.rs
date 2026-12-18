@@ -1,10 +1,14 @@
 //! Building low-poly meshes at load: boxes, capsules, cylinders, spheres, gears, coils and pointed
-//! streaks, each with flat normals and a vertex colour, merged into one `ArrayMesh` surface. Every
-//! view's geometry is made here once, when the level loads; nothing is built during play.
+//! streaks, each with a vertex colour, merged into one indexed `ArrayMesh` surface (vertices alike
+//! in everything are shared). Round sides (tubes, spheres, plates) have smooth normals, so
+//! `look::LIGHT`'s highlights run round them; everything else is flat. Every view's geometry is
+//! made here once, when the level loads; nothing is built during play.
 //!
 //! A mesh can carry two more `vec4`s a vertex for its shader ([`MeshBuilder::set_custom`],
 //! [`MeshBuilder::commit_custom`]): what each part turns about (`look::clockwork`), or which way a
 //! burst's piece flies (`burst.rs`).
+
+use std::collections::HashMap;
 
 use godot::classes::mesh::{ArrayCustomFormat, ArrayFormat, ArrayType, PrimitiveType};
 use godot::classes::ArrayMesh;
@@ -21,6 +25,8 @@ pub(crate) struct MeshBuilder {
     normals: Vec<Vector3>,
     colors: Vec<Color>,
     customs: Vec<Custom>,
+    /// Texture coordinates, in the surface only once one is not zero ([`MeshBuilder::set_uvs`]).
+    uvs: Vec<Vector2>,
     /// What the next triangles carry.
     custom: Custom,
 }
@@ -39,11 +45,37 @@ impl MeshBuilder {
     pub(crate) fn triangle_colors(&mut self, t: [Vector3; 3], colors: [Color; 3]) {
         let normal = (t[2] - t[0]).cross(t[1] - t[0]).normalized_or_zero();
         for (v, color) in t.into_iter().zip(colors) {
-            self.vertices.push(v);
-            self.normals.push(normal);
-            self.colors.push(color);
-            self.customs.push(self.custom);
+            self.vertex(v, normal, color);
         }
+    }
+
+    /// One vertex of a triangle (three calls make one, clockwise seen from its front).
+    pub(crate) fn vertex(&mut self, at: Vector3, normal: Vector3, color: Color) {
+        self.vertices.push(at);
+        self.normals.push(normal);
+        self.colors.push(color);
+        self.customs.push(self.custom);
+        self.uvs.push(Vector2::ZERO);
+    }
+
+    /// A quad `a b c d` (clockwise seen from its front) with a normal per corner; a corner that
+    /// meets its neighbour (a sphere's pole) leaves one triangle.
+    pub(crate) fn smooth_quad(&mut self, q: [(Vector3, Vector3); 4], color: Color) {
+        for t in [[0, 1, 2], [0, 2, 3]] {
+            let [a, b, c] = t.map(|i| q[i].0);
+            if (b - a).cross(c - a).length_squared() < 1e-16 {
+                continue;
+            }
+            for i in t {
+                self.vertex(q[i].0, q[i].1, color);
+            }
+        }
+    }
+
+    /// Gives the last `uvs.len()` vertices their texture coordinates, in the order they were added.
+    pub(crate) fn set_uvs(&mut self, uvs: &[Vector2]) {
+        let from = self.uvs.len().saturating_sub(uvs.len());
+        self.uvs[from..].copy_from_slice(uvs);
     }
 
     /// What the triangles added from here on carry in `CUSTOM0` and `CUSTOM1` (zeros at first).
@@ -131,7 +163,14 @@ impl MeshBuilder {
                 ring(r1, z1, i),
                 ring(r1, z1, j),
             );
-            self.quad([a0, b0, b1, a1], color);
+            // Round the side the normal leans with the taper.
+            let lean = (r0 - r1) / (z0 - z1).abs().max(1e-6);
+            let normal = |i: u32| {
+                let a = std::f32::consts::TAU * frac(i, sides);
+                (t.basis * Vector3::new(a.cos(), a.sin(), -lean)).normalized_or_zero()
+            };
+            let (na, nb) = (normal(i), normal(j));
+            self.smooth_quad([(a0, na), (b0, nb), (b1, nb), (a1, na)], color);
             self.triangle(c0, b0, a0, color);
             self.triangle(c1, a1, b1, color);
         }
@@ -148,20 +187,21 @@ impl MeshBuilder {
     ) {
         let point = |ring: u32, side: u32| {
             let lat = std::f32::consts::PI * frac(ring, rings);
-            let lon = std::f32::consts::TAU * frac(side, sides);
-            center + Vector3::new(lat.sin() * lon.cos(), lat.cos(), lat.sin() * lon.sin()) * radius
+            let lon = std::f32::consts::TAU * frac(side % sides, sides);
+            let out = Vector3::new(lat.sin() * lon.cos(), lat.cos(), lat.sin() * lon.sin());
+            (center + out * radius, out)
         };
         for r in 0..rings {
             for s in 0..sides {
-                let (a, b) = (point(r, s), point(r, s + 1));
-                let (c, d) = (point(r + 1, s + 1), point(r + 1, s));
-                if r == 0 {
-                    self.triangle(a, d, c, color);
-                } else if r + 1 == rings {
-                    self.triangle(a, d, b, color);
-                } else {
-                    self.quad([a, d, c, b], color);
-                }
+                self.smooth_quad(
+                    [
+                        point(r, s),
+                        point(r + 1, s),
+                        point(r + 1, s + 1),
+                        point(r, s + 1),
+                    ],
+                    color,
+                );
             }
         }
     }
@@ -169,11 +209,42 @@ impl MeshBuilder {
     /// A sphere as [`MeshBuilder::sphere`]'s, its front cut flat at `front` (local z).
     pub(crate) fn cut_sphere(&mut self, at: Vector3, radius: f32, front: f32, color: Color) {
         let mut ball = Self::new();
-        ball.sphere(Vector3::ZERO, radius, 6, 12, color);
+        ball.sphere(Vector3::ZERO, radius, 10, 18, color);
         for v in &mut ball.vertices {
             v.z = v.z.max(front);
         }
         self.append(&ball, Transform3D::new(Basis::IDENTITY, at));
+    }
+
+    /// A round wire of radius `wire` bent about local z at `radius`, from angle `arc.0` to `arc.1`
+    /// (radians, 0 is +x) in `steps`, its ends open.
+    pub(crate) fn hoop(
+        &mut self,
+        (radius, wire): (f32, f32),
+        arc: (f32, f32),
+        steps: u32,
+        t: Transform3D,
+        color: Color,
+    ) {
+        const ROUND: u32 = 10;
+        let at = |i: u32, j: u32| {
+            let along = arc.0 + (arc.1 - arc.0) * frac(i, steps);
+            let about = std::f32::consts::TAU * frac(j % ROUND, ROUND);
+            let out = Vector3::new(along.cos(), along.sin(), 0.0);
+            let n = out * about.cos() + Vector3::BACK * about.sin();
+            (
+                t * (out * radius + n * wire),
+                (t.basis * n).normalized_or_zero(),
+            )
+        };
+        for i in 0..steps {
+            for j in 0..ROUND {
+                self.smooth_quad(
+                    [at(i, j), at(i, j + 1), at(i + 1, j + 1), at(i + 1, j)],
+                    color,
+                );
+            }
+        }
     }
 
     /// An upright capsule (along y) from `bottom` to `top` (the ends of its axis) of `radius`.
@@ -234,10 +305,10 @@ impl MeshBuilder {
 
     /// Adds everything in `other`, moved by `t`.
     pub(crate) fn append(&mut self, other: &Self, t: Transform3D) {
-        for tri in other.vertices.chunks(3).zip(other.colors.chunks(3)) {
-            if let ([a, b, c], [color, ..]) = tri {
-                self.triangle(t * *a, t * *b, t * *c, *color);
-            }
+        // Normals by the inverse transpose, so a squashed copy's stay upright on its surface.
+        let turn = t.basis.inverse().transposed();
+        for ((v, n), color) in other.vertices.iter().zip(&other.normals).zip(&other.colors) {
+            self.vertex(t * *v, (turn * *n).normalized_or_zero(), *color);
         }
     }
 
@@ -311,14 +382,18 @@ impl MeshBuilder {
         t: Transform3D,
         color: Color,
     ) {
-        const STEPS: u32 = 2;
+        const STEPS: u32 = 4;
         let (y0, y1) = heights;
         let at = |i: u32, y: f32| {
             let a = angle - half + 2.0 * half * frac(i, STEPS);
-            t * Vector3::new(radius * a.cos(), y, radius * a.sin())
+            let out = Vector3::new(a.cos(), 0.0, a.sin());
+            (
+                t * (out * radius + Vector3::UP * y),
+                (t.basis * out).normalized_or_zero(),
+            )
         };
         for i in 0..STEPS {
-            self.quad([at(i, y0), at(i + 1, y0), at(i + 1, y1), at(i, y1)], color);
+            self.smooth_quad([at(i, y0), at(i + 1, y0), at(i + 1, y1), at(i, y1)], color);
         }
     }
 
@@ -335,18 +410,19 @@ impl MeshBuilder {
 
     /// One surface of everything added: triangles with normals and colours.
     pub(crate) fn commit(&self) -> Gd<ArrayMesh> {
+        let (kept, index) = self.weld();
         let mut mesh = ArrayMesh::new_gd();
-        mesh.add_surface_from_arrays(PrimitiveType::TRIANGLES, &self.arrays());
+        mesh.add_surface_from_arrays(PrimitiveType::TRIANGLES, &self.arrays(&kept, &index));
         mesh
     }
 
     /// As [`MeshBuilder::commit`], with each vertex' `CUSTOM0` and `CUSTOM1` as four floats.
     pub(crate) fn commit_custom(&self) -> Gd<ArrayMesh> {
-        let mut arrays = self.arrays();
+        let (kept, index) = self.weld();
+        let mut arrays = self.arrays(&kept, &index);
         let half = |from: usize| -> PackedFloat32Array {
-            self.customs
-                .iter()
-                .flat_map(|c| c[from..from + 4].iter().copied())
+            kept.iter()
+                .flat_map(|&i| self.customs[i][from..from + 4].iter().copied())
                 .collect()
         };
         arrays.set(slot(ArrayType::CUSTOM0), &half(0).to_variant());
@@ -363,15 +439,47 @@ impl MeshBuilder {
         mesh
     }
 
-    fn arrays(&self) -> VarArray {
+    /// The vertices that differ from every one before them, and each triangle corner's place among
+    /// them.
+    fn weld(&self) -> (Vec<usize>, Vec<i32>) {
+        let mut seen: HashMap<[u32; 20], i32> = HashMap::with_capacity(self.vertices.len());
+        let mut kept = Vec::new();
+        let mut index = Vec::with_capacity(self.vertices.len());
+        for i in 0..self.vertices.len() {
+            let (v, n, c, uv) = (
+                self.vertices[i],
+                self.normals[i],
+                self.colors[i],
+                self.uvs[i],
+            );
+            let mut key = [0_u32; 20];
+            let values = [v.x, v.y, v.z, n.x, n.y, n.z, c.r, c.g, c.b, c.a, uv.x, uv.y];
+            for (k, value) in key.iter_mut().zip(values.iter().chain(&self.customs[i])) {
+                *k = value.to_bits();
+            }
+            index.push(*seen.entry(key).or_insert_with(|| {
+                kept.push(i);
+                i32::try_from(kept.len() - 1).unwrap_or(i32::MAX)
+            }));
+        }
+        (kept, index)
+    }
+
+    fn arrays(&self, kept: &[usize], index: &[i32]) -> VarArray {
         let mut arrays = VarArray::new();
         arrays.resize(slot(ArrayType::MAX), &Variant::nil());
-        let vertices = PackedVector3Array::from(self.vertices.as_slice());
-        let normals = PackedVector3Array::from(self.normals.as_slice());
-        let colors = PackedColorArray::from(self.colors.as_slice());
+        let vertices: PackedVector3Array = kept.iter().map(|&i| self.vertices[i]).collect();
+        let normals: PackedVector3Array = kept.iter().map(|&i| self.normals[i]).collect();
+        let colors: PackedColorArray = kept.iter().map(|&i| self.colors[i]).collect();
         arrays.set(slot(ArrayType::VERTEX), &vertices.to_variant());
         arrays.set(slot(ArrayType::NORMAL), &normals.to_variant());
         arrays.set(slot(ArrayType::COLOR), &colors.to_variant());
+        if self.uvs.iter().any(|uv| *uv != Vector2::ZERO) {
+            let uvs: PackedVector2Array = kept.iter().map(|&i| self.uvs[i]).collect();
+            arrays.set(slot(ArrayType::TEX_UV), &uvs.to_variant());
+        }
+        let index = PackedInt32Array::from(index);
+        arrays.set(slot(ArrayType::INDEX), &index.to_variant());
         arrays
     }
 }

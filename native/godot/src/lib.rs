@@ -11,6 +11,7 @@ mod flow_views;
 mod frame_stream;
 mod game_root;
 mod game_world;
+mod gloves;
 mod haptics;
 mod input;
 mod look;

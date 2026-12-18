@@ -120,13 +120,24 @@ func _room() -> void:
 	_check(colors.size() == vertices.size(), "vertex-coloured by box kind and light")
 	var under_lamp := 0.0
 	var in_corner := 1.0
+	var shaded := 1.0
+	var clear := 0.0
 	for i in vertices.size():
 		if absf(vertices[i].y) < 0.001 and vertices[i].distance_to(Vector3(-2.1, 0, -2.4)) < 0.3:
 			under_lamp = maxf(under_lamp, colors[i].get_luminance())
 		if absf(vertices[i].y) < 0.001 and vertices[i].distance_to(Vector3(-4, 0, 2.5)) < 0.3:
 			in_corner = minf(in_corner, colors[i].get_luminance())
+		# The floor either side of the lamp over C0 (x -2.1), as far from it: C0 hides it from one.
+		if vertices[i].distance_to(Vector3(-1.0, 0, -2.875)) < 0.05:
+			shaded = minf(shaded, colors[i].get_luminance())
+		if vertices[i].distance_to(Vector3(-3.25, 0, -2.875)) < 0.05:
+			clear = maxf(clear, colors[i].get_luminance())
 	_check(under_lamp > in_corner * 1.5, "a pool of light under a lamp (%.2f, %.2f)" % [under_lamp, in_corner])
+	_check(shaded < clear * 0.85, "the cover's shadow beside it (%.2f, %.2f)" % [shaded, clear])
+	var uvs: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
+	_check(uvs.size() == vertices.size(), "with the wood's grain on it")
 	var material := room.material_override as BaseMaterial3D
+	_check(material.albedo_texture != null, "from a texture made at load")
 	_check(material.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED, "the light is baked, not real-time")
 	var aabb := mesh.get_aabb()
 	_check(aabb.position.is_equal_approx(ROOM_MIN), "the room starts at the walls' outside (%s)" % aabb.position)

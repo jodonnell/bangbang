@@ -55,7 +55,7 @@ use game_core::bot::Bot;
 use game_core::enemy::EnemyState;
 use game_core::frame_stream::phase_code;
 use game_core::level::LevelDesc;
-use game_core::prop::{Hand, PropState};
+use game_core::prop::{Hand, PropKind, PropState};
 use game_core::stress::Stress;
 use game_core::world::{Event, Phase, World};
 use godot::classes::{
@@ -71,6 +71,7 @@ use crate::convert::{frame_basis, metres, snapshot_input, unit};
 use crate::effects::{Flashes, Gauge};
 use crate::enemy_views::{ArmRig, EnemyViews};
 use crate::flow_views::{FlowViews, Message};
+use crate::gloves::Hold;
 use crate::haptics::{Haptics, PulseKind};
 use crate::input::{InputSnapshot, LEFT};
 use crate::look;
@@ -285,6 +286,8 @@ pub(crate) struct GameWorld {
     views: Option<Views>,
     rig: Option<Gd<PlayerRig>>,
     gauge: Option<Gauge>,
+    /// What each glove was last told its hand holds.
+    holds: [Hold; 2],
     bot: Option<Bot>,
     /// The stress schedule, when the world is the stress level.
     stress: Option<Stress>,
@@ -316,6 +319,7 @@ impl INode3D for GameWorld {
             views: None,
             rig: None,
             gauge: None,
+            holds: [Hold::Nothing; 2],
             bot: None,
             stress: None,
             haptics: Haptics::new(),
@@ -901,6 +905,7 @@ impl GameWorld {
         base.add_child(&room);
         let level = world.level();
         base.add_child(&scenery::build(level, &turning));
+        base.add_child(&scenery::halos());
         let (lo, hi) = level
             .boxes
             .iter()
@@ -958,8 +963,8 @@ impl GameWorld {
     /// this once it is ready.
     pub(crate) fn attach_rig(&mut self, rig: Gd<PlayerRig>) {
         let lit = self.views.as_ref().map(|v| v.lit.clone());
-        if let (Some(mut hand), Some(lit)) = (rig.bind().hand_node(LEFT), lit) {
-            let mut gauge = Gauge::new(&mut hand, &lit);
+        if let (Some(mut wrist), Some(lit)) = (rig.bind().wrist_node(LEFT), lit) {
+            let mut gauge = Gauge::new(&mut wrist, &lit);
             let shown = self
                 .tunables
                 .as_ref()
@@ -1050,6 +1055,7 @@ impl GameWorld {
         if self.bot.is_some() || self.stress.is_some() {
             self.show_scripted();
         }
+        self.show_holds();
     }
 
     /// A frame of `frame_us` with the ticks held (the XR session has no focus). The world doesn't
@@ -1232,6 +1238,29 @@ impl GameWorld {
         if self.fx_sent != Some(fx) {
             RenderingServer::singleton()
                 .global_shader_parameter_set(&self.fx_name, &record_sent(&mut self.fx_sent, fx));
+        }
+    }
+
+    /// Tells the gloves what the hands hold, when that changes.
+    fn show_holds(&mut self) {
+        let (Some(world), Some(rig)) = (self.world.as_ref(), self.rig.as_mut()) else {
+            return;
+        };
+        for hand in [Hand::Left, Hand::Right] {
+            let hold = world
+                .hand(hand)
+                .held
+                .and_then(|prop| world.props().get(prop))
+                .map_or(Hold::Nothing, |p| match p.kind {
+                    PropKind::Pistol | PropKind::Shotgun | PropKind::Smg => Hold::Gun,
+                    PropKind::Bat | PropKind::Bottle => Hold::Shaft,
+                    PropKind::Mug | PropKind::Ashtray => Hold::Thing,
+                });
+            let shown = &mut self.holds[hand.index()];
+            if *shown != hold {
+                *shown = hold;
+                rig.bind_mut().set_hold(hand.index(), hold);
+            }
         }
     }
 

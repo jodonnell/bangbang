@@ -1,5 +1,5 @@
 //! `PlayerRig`: the player's body in the scene. An `XROrigin3D` that owns the camera and two
-//! placeholder hands, and produces the tick's [`InputSnapshot`] from one of three sources:
+//! hands in gloves (`gloves.rs`), and produces the tick's [`InputSnapshot`] from one of three sources:
 //!
 //! - **XR**: the headset and controllers through Godot's OpenXR interface, when it initialized
 //!   (the Quest build). The head is `XRServer`'s HMD transform; each hand is its controller
@@ -21,31 +21,25 @@
 //! session has focus; `GameRoot` holds the ticks while it does not (a system menu, Guardian).
 
 use game_core::display::{tick_us, DESKTOP_TICK_US, TARGET_REFRESH_HZ};
-use godot::classes::base_material_3d::ShadingMode;
 use godot::classes::display_server::VSyncMode;
 use godot::classes::input::MouseMode;
 use godot::classes::open_xr_interface::SessionState;
 use godot::classes::xr_pose::TrackingConfidence;
 use godot::classes::{
-    BoxMesh, DisplayServer, Engine, IXrOrigin3D, Input, InputEvent, InputEventKey,
-    InputEventMouseButton, InputEventMouseMotion, MeshInstance3D, OpenXrApiExtension,
-    StandardMaterial3D, XrCamera3D, XrOrigin3D, XrPositionalTracker, XrServer,
+    DisplayServer, Engine, IXrOrigin3D, Input, InputEvent, InputEventKey, InputEventMouseButton,
+    InputEventMouseMotion, OpenXrApiExtension, XrCamera3D, XrOrigin3D, XrPositionalTracker,
+    XrServer,
 };
 use godot::global::{Key, MouseButton};
 use godot::prelude::*;
 use godot::signal::ConnectHandle;
 
 use crate::flat::{FlatControls, FlatRig, MOUSE_RADIANS_PER_PIXEL};
+use crate::gloves::{Glove, Hold, GRIP_TILT};
 use crate::input::{HandInput, InputSnapshot, HAND_KEYS, LEFT, RIGHT};
 
 /// The camera's near plane (m): close enough for a hand at the face.
 const CAMERA_NEAR: f32 = 0.05;
-/// The placeholder glove: a box the size of a closed hand (m), one colour per hand.
-const GLOVE_SIZE: Vector3 = Vector3::new(0.09, 0.06, 0.13);
-const GLOVE_COLOURS: [Color; 2] = [
-    Color::from_rgb(0.25, 0.55, 0.95),
-    Color::from_rgb(0.95, 0.45, 0.2),
-];
 /// The node names of what the rig builds.
 const CAMERA_NAME: &str = "Camera";
 const HAND_NAMES: [&str; 2] = ["LeftHand", "RightHand"];
@@ -133,6 +127,9 @@ pub(crate) struct PlayerRig {
     camera: Option<Gd<XrCamera3D>>,
     hands: [Option<Gd<Node3D>>; 2],
     hands_shown: [bool; 2],
+    gloves: [Option<Glove>; 2],
+    /// `show_poses` has put the hands at aim poses from the world (the bot, the stress schedule).
+    shows_poses: bool,
 }
 
 #[godot_api]
@@ -157,6 +154,8 @@ impl IXrOrigin3D for PlayerRig {
             camera: None,
             hands: [None, None],
             hands_shown: [true, true],
+            gloves: [None, None],
+            shows_poses: false,
         }
     }
 
@@ -374,6 +373,17 @@ impl PlayerRig {
         XrInput::new().read(&self.snapshot).to_dictionary()
     }
 
+    /// The glove of hand `side` (0 left, 1 right) as drawn: {hold ("nothing", "gun", "shaft",
+    /// "thing"), tilt (degrees up from the aim), curl (the thumb, the index finger and the others,
+    /// 0 to 1)}; empty without one. Allocates: for tests.
+    #[func]
+    fn glove_info(&self, side: i64) -> VarDictionary {
+        usize::try_from(side)
+            .ok()
+            .and_then(|side| self.gloves.get(side)?.as_ref())
+            .map_or_else(VarDictionary::new, Glove::info)
+    }
+
     /// Puts the flat rig back at the start: standing at the origin, looking ahead, hands at rest.
     #[func]
     fn reset_flat(&mut self) {
@@ -502,6 +512,15 @@ impl PlayerRig {
         let snapshot = snapshot.released_when_untracked(&self.snapshot);
         self.snapshot = snapshot;
         self.show(&snapshot);
+        for (glove, hand) in self.gloves.iter_mut().zip(&snapshot.hands) {
+            if let Some(glove) = glove.as_mut().filter(|_| hand.tracked) {
+                // A hand with an aim of its own is in the controller's grip pose; without one (or
+                // in poses shown from the world) its basis is the aim's.
+                let in_grip = hand.aim.is_some() && !self.shows_poses;
+                let tilt = if in_grip { GRIP_TILT } else { 0.0 };
+                glove.tick(dt, hand.trigger, hand.grip, tilt);
+            }
+        }
         &self.snapshot
     }
 
@@ -513,6 +532,7 @@ impl PlayerRig {
     /// sit at `head`'s position; the headset's own pitch and roll stay (a soak's headset lies on a
     /// table). The next tick's own snapshot moves the hands back; the rig stays where it was put.
     pub(crate) fn show_poses(&mut self, head: Transform3D, hands: [Transform3D; 2]) {
+        self.shows_poses = true;
         let origin = match self.xr {
             None => {
                 if let Some(camera) = self.camera.as_mut() {
@@ -534,9 +554,20 @@ impl PlayerRig {
         }
     }
 
-    /// The node that follows a hand (by `input::LEFT` or `RIGHT`), once the rig is ready.
-    pub(crate) fn hand_node(&self, side: usize) -> Option<Gd<Node3D>> {
-        self.hands.get(side).cloned().flatten()
+    /// What hand `side` holds, for its glove (shown from the next tick on).
+    pub(crate) fn set_hold(&mut self, side: usize, hold: Hold) {
+        if let Some(glove) = self.gloves.get_mut(side).and_then(Option::as_mut) {
+            glove.set_hold(hold);
+        }
+    }
+
+    /// The node on the cuff of hand `side`, where a watch is read (the hand's own without a glove),
+    /// once the rig is ready.
+    pub(crate) fn wrist_node(&self, side: usize) -> Option<Gd<Node3D>> {
+        match self.gloves.get(side) {
+            Some(Some(glove)) => Some(glove.wrist()),
+            _ => self.hands.get(side).cloned().flatten(),
+        }
     }
 
     /// The camera's node, once the rig is ready (the death flash hangs on it).
@@ -624,30 +655,15 @@ impl PlayerRig {
                 .base()
                 .try_get_node_as::<Node3D>(HAND_NAMES[side])
                 .unwrap_or_else(|| {
-                    let hand = glove(HAND_NAMES[side], GLOVE_COLOURS[side]);
+                    let mut hand = Node3D::new_alloc();
+                    hand.set_name(HAND_NAMES[side]);
+                    self.gloves[side] = Glove::new(side, &mut hand);
                     self.base_mut().add_child(&hand);
                     hand
                 });
             self.hands[side] = Some(hand);
         }
     }
-}
-
-/// A placeholder hand: a vertex-lit box under a `Node3D` that takes the controller's pose.
-fn glove(name: &str, colour: Color) -> Gd<Node3D> {
-    let mut material = StandardMaterial3D::new_gd();
-    material.set_shading_mode(ShadingMode::PER_VERTEX);
-    material.set_albedo(colour);
-    let mut mesh = BoxMesh::new_gd();
-    mesh.set_size(GLOVE_SIZE);
-    mesh.set_material(&material);
-    let mut glove = MeshInstance3D::new_alloc();
-    glove.set_name("Glove");
-    glove.set_mesh(&mesh);
-    let mut hand = Node3D::new_alloc();
-    hand.set_name(name);
-    hand.add_child(&glove);
-    hand
 }
 
 /// The built-in sway `t` seconds in: the head drifts side to side, the hands circle in front of

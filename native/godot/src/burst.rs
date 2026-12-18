@@ -57,7 +57,8 @@ uniform float spin = 7.0;
 uniform float gravity = 6.0;
 uniform float lifetime = 2.0;
 
-varying vec3 shade;
+varying vec3 world_normal;
+varying vec3 to_eye;
 
 void vertex() {
 	float t = clamp(fx_time - kill_time, 0.0, lifetime);
@@ -72,11 +73,12 @@ void vertex() {
 	float size = 1.0 - smoothstep(lifetime * 0.55, lifetime, t);
 	VERTEX = at + turn(VERTEX - centre, axis, a) * size;
 	vec3 n = turn(NORMAL, axis, a);
-	shade = COLOR.rgb * lamplight(normalize(mat3(MODEL_MATRIX) * n));
+	world_normal = mat3(MODEL_MATRIX) * n;
+	to_eye = CAMERA_POSITION_WORLD - (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
 
 void fragment() {
-	ALBEDO = shade;
+	ALBEDO = finish(COLOR, normalize(world_normal), normalize(to_eye));
 }
 ";
 

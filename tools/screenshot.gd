@@ -1,23 +1,82 @@
 extends SceneTree
-## Renders the main scene in a window and saves build/screens/main.png (`make screenshots`), for
-## checking the look without playing. Call _save again for more
-## shots. The player rig plays its built-in sway. Needs a display, so it is not part of
+## Renders the main scene in a window and saves shots to build/screens/ (`make screenshots`), for
+## checking the look without playing: the room from the player's spot, the hands (open, closed,
+## holding things) and the stress level's enemies. Needs a display, so it is not part of
 ## `make validate`.
 
 const OUT_DIR := "res://build/screens"
+const HEAD := Vector3(0, 1.6, 0)
+## Ticks a pose is held before its shot: the fingers have closed by then.
+const SETTLE := 40
+
+var _game: GameRoot
 
 
 func _initialize() -> void:
 	DirAccess.make_dir_recursive_absolute(ProjectSettings.globalize_path(OUT_DIR))
-	var scene: PackedScene = load("res://main.tscn")
-	var game: GameRoot = scene.instantiate()
-	root.add_child(game)
-	game.rig().script_demo()
-	await _frames(30)
-	_save("main")
-	root.remove_child(game)
-	game.free()
+	await process_frame
+	await _open()
+	var low := Transform3D(Basis.from_euler(Vector3(-0.25, 0, 0)), HEAD)
+	await _shot("room", low, Vector3(-0.3, 1.0, -0.5), Vector3(0.3, 1.0, -0.5), 0.0, 0.0)
+	var back := Transform3D(Basis.from_euler(Vector3(-0.15, PI * 0.8, 0)), Vector3(1.5, 1.7, -4.5))
+	await _shot("room_back", back, Vector3(-0.3, 1.0, -0.5), Vector3(0.3, 1.0, -0.5), 0.0, 0.0)
+	var close := Transform3D(Basis.from_euler(Vector3(-0.6, 0, 0)), HEAD)
+	var left := Vector3(-0.11, 1.38, -0.32)
+	var right := Vector3(0.11, 1.38, -0.32)
+	await _shot("hands_open", close, left, right, 0.0, 0.0)
+	await _shot("hands_point", close, left, right, 1.0, 0.0)
+	await _shot("hands_fist", close, left, right, 1.0, 1.0)
+	for i in 7:
+		await _hold(i, close, left, right)
+	_close()
+	await _open()
+	_game.world().set_stress(true)
+	await _frames(260)
+	_save("enemies")
+	_close()
 	quit(0)
+
+
+func _open() -> void:
+	var scene: PackedScene = load("res://main.tscn")
+	_game = scene.instantiate()
+	root.add_child(_game)
+	await _frames(2)
+	while _game.world().warming():
+		await _frames(1)
+
+
+func _close() -> void:
+	root.remove_child(_game)
+	_game.free()
+
+
+func _hand(at: Vector3, trigger: float, grip: float) -> Dictionary:
+	return {"transform": Transform3D(Basis.IDENTITY, at), "trigger": trigger, "grip": grip}
+
+
+func _pose(head: Transform3D, left: Dictionary, right: Dictionary) -> void:
+	_game.rig().script_poses([{"head": head, "left": left, "right": right}])
+
+
+func _shot(name: String, head: Transform3D, left: Vector3, right: Vector3, trigger: float, grip: float) -> void:
+	_pose(head, _hand(left, trigger, grip), _hand(right, trigger, grip))
+	await _frames(SETTLE)
+	_save(name)
+
+
+## Takes prop `i` in the right hand, shows it in front of the camera, and lets it go.
+func _hold(i: int, head: Transform3D, left: Vector3, right: Vector3) -> void:
+	var at := _game.world().prop_view(i).global_position
+	_pose(head, _hand(left, 0.0, 0.0), _hand(at, 0.0, 0.0))
+	await _frames(4)
+	_pose(head, _hand(left, 0.0, 0.0), _hand(at, 0.0, 1.0))
+	await _frames(4)
+	_pose(head, _hand(left, 0.0, 0.0), _hand(right, 0.0, 1.0))
+	await _frames(SETTLE)
+	_save("hold_%d" % i)
+	_pose(head, _hand(left, 0.0, 0.0), _hand(right, 0.0, 0.0))
+	await _frames(4)
 
 
 func _frames(n: int) -> void:

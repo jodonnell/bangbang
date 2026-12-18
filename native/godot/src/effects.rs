@@ -124,19 +124,15 @@ pub(crate) struct Gauge {
     last: Option<u32>,
 }
 
-/// Where the gauge sits on the hand (the controller's grip pose: -z ahead, so +z is the wrist).
-const GAUGE_AT: Vector3 = Vector3::new(0.0, 0.035, 0.075);
-
 impl Gauge {
-    /// The gauge, as a child of `hand` (the left hand's node).
-    pub(crate) fn new(hand: &mut Gd<Node3D>, backing_material: &Gd<ShaderMaterial>) -> Self {
+    /// The gauge, worn on `wrist` (the left glove's: y out of the cuff).
+    pub(crate) fn new(wrist: &mut Gd<Node3D>, backing_material: &Gd<ShaderMaterial>) -> Self {
         let mut root = Node3D::new_alloc();
         root.set_name("ScaleGauge");
-        root.set_position(GAUGE_AT);
         let mut back = MeshBuilder::new();
         back.block(
             Vector3::new(0.0, -0.003, 0.0),
-            Vector3::new(0.088, 0.006, 0.016),
+            Vector3::new(0.058, 0.006, 0.02),
             Basis::IDENTITY,
             look::BACKING,
         );
@@ -157,9 +153,9 @@ impl Gauge {
         fill.set_name("Fill");
         fill.set_mesh(&bar.commit());
         fill.set_material_override(&material);
-        fill.set_scale(Vector3::new(0.08, 0.004, 0.01));
+        fill.set_scale(Vector3::new(0.05, 0.002, 0.012));
         root.add_child(&fill);
-        hand.add_child(&root);
+        wrist.add_child(&root);
         Self {
             root,
             material,
