@@ -1084,8 +1084,10 @@ fn steps_never_grow_the_event_buffer_in_the_worst_enemy_tick() {
     assert_eq!(spawns, 4);
     // Each enemy's share: its spawn, then per transition a shot and a hit or refusal per pellet.
     assert_eq!(EVENTS_PER_ENEMY, 1 + MAX_ENEMY_STEPS * (1 + MAX_PELLETS));
-    // The enemies' share of the budget is needed: without it, this tick would not fit.
-    let without_enemies = MAX_EVENTS_PER_TICK - MAX_ACTIVE_ENEMIES * EVENTS_PER_ENEMY;
+    // The enemies' share of the budget is needed: without it (and with no bat deflecting, the
+    // deflections' share), this tick would not fit.
+    let without_enemies =
+        MAX_EVENTS_PER_TICK - DEFLECT_EVENTS - MAX_ACTIVE_ENEMIES * EVENTS_PER_ENEMY;
     assert!(events.len() > without_enemies, "{}", events.len());
 }
 

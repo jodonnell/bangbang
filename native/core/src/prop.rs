@@ -57,6 +57,13 @@ impl PropKind {
         }
     }
 
+    /// Whether it is a melee prop: swung fast, it deflects bullets (others only block them), and
+    /// it hits with its whole length rather than its tip. Only the bat (the plan's "pipe or bat").
+    #[must_use]
+    pub fn is_melee(self) -> bool {
+        matches!(self, Self::Bat)
+    }
+
     #[must_use]
     pub fn index(self) -> usize {
         match self {
@@ -124,8 +131,16 @@ pub struct PropTunables {
     pub throw_min_speed_mm_s: i32,
     /// Throws are capped at this speed (tracking glitches can read absurd speeds).
     pub throw_max_speed_mm_s: i32,
-    /// A hand or held prop touching a target at least this fast (mm/s) hits it.
+    /// A hand or held prop touching a target at least this fast (mm/s) hits it: a fist by the
+    /// hand's speed, a held prop by its tip's (a wrist flick counts; a hand moving while the tip
+    /// stays put doesn't), both over `punch_window_us`.
     pub punch_min_speed_mm_s: i32,
+    /// A bullet hitting a held melee prop whose tip moves at least this fast (mm/s, as for
+    /// punches) is deflected: reflected off the prop's surface and turned into a player bullet.
+    /// Slower, or any other prop, it is blocked.
+    pub deflect_min_speed_mm_s: i32,
+    /// A deflected bullet's speed, in permille of its speed before.
+    pub deflect_speed_permille: i32,
     /// Downwards, in mm/s².
     pub gravity_mm_s2: i32,
     /// The part of the speed into a surface that a bounce gives back, in permille.
@@ -164,6 +179,8 @@ impl Default for PropTunables {
             throw_min_speed_mm_s: 1_500,
             throw_max_speed_mm_s: 25_000,
             punch_min_speed_mm_s: 2_000,
+            deflect_min_speed_mm_s: 3_000,
+            deflect_speed_permille: 1_000,
             gravity_mm_s2: 9_810,
             restitution_permille: 300,
             friction_permille: 600,

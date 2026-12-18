@@ -136,6 +136,27 @@ impl Shape {
         }
     }
 
+    /// The point of the shape's core (the sphere's centre, the capsule's axis segment) nearest
+    /// `p`, rounded to the millimetre: `p` minus it is the outward normal at a surface point `p`.
+    #[must_use]
+    pub fn nearest_core_point(&self, p: Vec3) -> Vec3 {
+        match *self {
+            Self::Sphere { center, .. } => center,
+            Self::Capsule { a, b, .. } => {
+                let u = b - a;
+                let uu = i64::try_from(u.length_sq()).unwrap_or(i64::MAX);
+                let mu = (p - a).dot(u);
+                if uu == 0 || mu <= 0 {
+                    a
+                } else if mu >= uu {
+                    b
+                } else {
+                    Vec3::lerp(a, b, mu, uu)
+                }
+            }
+        }
+    }
+
     /// The smallest box around the shape. A sweep that misses it misses the shape: it is the
     /// reject [`Shape::sweep`] starts with (the segment's box grown by the radius against the
     /// core's box), turned round so it can be computed once per shape.

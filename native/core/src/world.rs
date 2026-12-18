@@ -20,7 +20,10 @@
 //!    triggers fire or click; hands and held props punch. Anything that counts as an action (a
 //!    shot, a throw, a punch) is noted.
 //! 2. **The clock.** World time advances by `tick × scale`, with a burst for this tick's actions.
-//! 3. **World time.** Bullets fly (against walls, the player, held props and foes); thrown and
+//! 3. **World time.** Bullets fly (against walls, the player, held props and foes; an enemy
+//!    bullet that hits a held melee prop swung fast enough is deflected (bullets are swept
+//!    against held props as seen from them, over their move this tick): reflected off it, made
+//!    the player's, and flown on from there for the rest of the step); thrown and
 //!    falling props fly, bounce, land, hit foes or are caught; the SMG fires the rest of its
 //!    burst as it comes due (each round buys a burst on the next tick); the turret fixture fires;
 //!    enemies of the current wave come in, walk, aim, fire and strike; then the wave and the level
@@ -32,7 +35,9 @@
 //! through the level's grid (`broad`), and up to [`MAX_TARGETS`] targets, each first rejected by
 //! its bounds, computed once a step): the props (at most [`MAX_PROPS`]) are scanned twice (grab
 //! search for a pressing hand, flight for the flying ones); a flying prop sweeps against the walls, two hands
-//! and the live foes (two shapes per enemy); punches sweep two probes per hand against them. The
+//! and the live foes (two shapes per enemy); punches sweep up to six probes per hand against them
+//! (the fist, and the held prop's tip or, for a melee prop, five points along it). A deflected
+//! bullet costs one more sweep. The
 //! enemies (at most [`MAX_ACTIVE_ENEMIES`] alive) each do a few timer compares and one position
 //! interpolation a tick, a re-plan (a direction, maybe a new leg) every `replan_us` of world time,
 //! staggered, and a shot's spawn when they fire. The wave check walks the [`MAX_ENEMIES`] slots.
@@ -40,13 +45,15 @@
 use std::hash::{Hash, Hasher};
 
 use crate::broad::BoxGrid;
-use crate::bullet::{Bullet, BulletHit, BulletPool, Struck, Target, Team, MAX_BULLETS};
+use crate::bullet::{
+    Bullet, BulletHit, BulletPool, Mover, Redirect, Struck, Target, Team, MAX_BULLETS,
+};
 use crate::clock::{Poses, TimeTunables, WorldClock};
 use crate::enemy::{
     aim_frame, Act, Enemy, EnemyState, EnemyTunables, MAX_ACTIVE_ENEMIES, MAX_ENEMIES,
     MAX_ENEMY_STEPS,
 };
-use crate::fixed::{Frame, Vec3, DIR_ONE};
+use crate::fixed::{div_round, saturate_i32, Frame, Motion, Vec3, DIR_ONE};
 use crate::level::{FlowTunables, LevelDesc};
 use crate::prop::{
     bounce, nearest_in_reach, release_spin, Flight, Hand, Prop, PropShape, PropState, PropTunables,
@@ -57,6 +64,10 @@ use crate::weapon::{
     muzzle, round_velocities, Gun, GunStats, Pull, WeaponTunables, MAX_BURST, MAX_PELLETS,
 };
 
+/// How many points along a held melee prop punch, from its tip to its other end: 5 on the bat's
+/// 760 mm axis is one every 190 mm, so a foe's head (r 120) or torso (r 180) can't slip between
+/// two of them unless it only grazes the bat's side.
+const SWING_POINTS: usize = 5;
 /// The most turret shots one tick fires; a backlog past that (from a tiny period) is dropped.
 pub const MAX_SHOTS_PER_TICK: usize = 8;
 /// How many foes (things the player kills) there can be: the turret fixture and the enemies.
@@ -76,6 +87,11 @@ const EVENTS_PER_HAND: usize =
 const EVENTS_PER_ENEMY: usize = 1 + MAX_ENEMY_STEPS * (1 + MAX_PELLETS);
 /// The flow's events in one tick: a restart, the start, a wave cleared and the win.
 const FLOW_EVENTS: usize = 4;
+/// A deflected bullet writes one event more than one that stops (the deflection, then the hit
+/// that ends its turned flight), and only an enemy bullet can be deflected, once a tick: every
+/// bullet in the pool, each turret shot and each enemy pellet fired in the tick.
+const DEFLECT_EVENTS: usize =
+    MAX_BULLETS + MAX_SHOTS_PER_TICK + MAX_ACTIVE_ENEMIES * MAX_ENEMY_STEPS * MAX_PELLETS;
 /// The most events one step can write:
 ///
 /// - every live bullet hitting something (bullets fired in phase 1 are among them),
@@ -84,7 +100,8 @@ const FLOW_EVENTS: usize = 4;
 /// - one event per prop (caught, bounced, landed or hitting a foe),
 /// - each foe killed, once,
 /// - each active enemy's events (spawns are capped by the active cap),
-/// - the player's death, once, and the flow's events.
+/// - the player's death, once, and the flow's events,
+/// - one more per deflected bullet.
 pub const MAX_EVENTS_PER_TICK: usize = MAX_BULLETS
     + 2 * MAX_SHOTS_PER_TICK
     + 2 * EVENTS_PER_HAND
@@ -92,7 +109,8 @@ pub const MAX_EVENTS_PER_TICK: usize = MAX_BULLETS
     + MAX_FOES
     + MAX_ACTIVE_ENEMIES * EVENTS_PER_ENEMY
     + 1
-    + FLOW_EVENTS;
+    + FLOW_EVENTS
+    + DEFLECT_EVENTS;
 
 /// The player's hittable body, hung from the eyes. Hands can't be hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -306,6 +324,14 @@ pub enum Event {
         prop: usize,
         at: Vec3,
     },
+    /// A bullet hit the melee prop held in `by_hand` while it was swung fast enough: it was
+    /// reflected off the prop at `at` and is now the player's, flying on in the same slot. An
+    /// action: it buys a burst of world time on the next tick.
+    BulletDeflected {
+        bullet: usize,
+        at: Vec3,
+        by_hand: Hand,
+    },
     /// A player bullet hit a foe.
     TargetShot {
         bullet: usize,
@@ -373,8 +399,17 @@ pub struct HandState {
     pub trigger: bool,
     /// The prop in this hand.
     pub held: Option<usize>,
-    /// The held prop and its tip last tick, for punches with it.
-    prev_tip: Option<(usize, Vec3)>,
+    /// The held prop, its centre and its axis last tick, for swings with it.
+    prev_pose: Option<(usize, Vec3, Vec3)>,
+    /// How the held prop moved over this tick, for the bullets that flew meanwhile; none if it
+    /// didn't, or was only just taken.
+    swept: Option<Motion>,
+    /// Recent positions of the held prop's tip in real time (restarted when the hand takes
+    /// another prop), for its swing speed.
+    tip_tracker: crate::prop::HandTracker,
+    /// The held prop's tip speed this tick (mm/s, over `punch_window_us`; 0 with nothing held):
+    /// what punches with the prop and deflections are judged by.
+    pub swing_mm_s: i32,
 }
 
 /// Everything that lives in world time, and the hands.
@@ -573,11 +608,27 @@ impl World {
         // Phase 3: world time.
         self.rebuild_targets();
         let mut hits = Hits::default();
+        let deflect = self.deflectors();
         let (walls, targets) = (&self.walls, &self.targets[..self.target_count]);
-        let ids = &self.target_ids;
-        self.bullets.step_grid(dt, walls, targets, |hit| {
-            events.push(bullet_event(hit, ids, &mut hits));
-        });
+        let (ids, t) = (&self.target_ids, &self.tunables.props);
+        // Held props moved in real time over the tick the bullets now fly through.
+        let mut movers = [None; 2];
+        for (target, id) in ids[..targets.len()].iter().enumerate() {
+            if let TargetId::Held(hand, prop) = *id {
+                let ball = t.shape(self.props[prop].kind).bounding_radius();
+                movers[hand.index()] = self.hands[hand.index()].swept.map(|motion| Mover {
+                    target,
+                    motion,
+                    ball,
+                });
+            }
+        }
+        self.bullets
+            .step_grid_turning(dt, walls, targets, &movers, |hit| {
+                let (event, turn) = bullet_event(hit, targets, ids, deflect, t, &mut hits);
+                events.push(event);
+                turn
+            });
         self.apply_hits(&hits, events);
         self.fly_props(dt, events);
         for hand in Hand::ALL {
@@ -885,13 +936,19 @@ impl World {
         events: &mut Vec<Event>,
     ) {
         let mut hits = Hits::default();
+        let deflect = self.deflectors();
         let (walls, targets) = (&self.walls, &self.targets[..self.target_count]);
+        let (ids, t) = (&self.target_ids, &self.tunables.props);
         for v in velocities {
             match self.bullets.spawn(from, *v, team) {
                 Ok(slot) => {
-                    if let Some(hit) = self.bullets.advance_grid(slot, late_us, walls, targets) {
-                        events.push(bullet_event(hit, &self.target_ids, &mut hits));
-                    }
+                    self.bullets
+                        .advance_grid_turning(slot, late_us, walls, targets, |hit| {
+                            let (event, turn) =
+                                bullet_event(hit, targets, ids, deflect, t, &mut hits);
+                            events.push(event);
+                            turn
+                        });
                 }
                 Err(_) => events.push(Event::BulletRefused),
             }
@@ -914,20 +971,68 @@ impl World {
         }
     }
 
-    /// A hand (or the tip of what it holds) that touched a live foe since last tick, moving at
-    /// least the punch speed, kills it. Returns whether it hit anything.
+    /// Measures the swing of what `hand` holds: its tip's speed over the punch window, restarted
+    /// whenever the hand takes another prop (0 with nothing held).
+    fn track_swing(&mut self, hand: Hand) {
+        let t = self.tunables.props;
+        let real_us = self.real_us;
+        let held = self.hands[hand.index()].held;
+        let tip = held.map(|p| self.props[p].tip(&t));
+        let hs = &mut self.hands[hand.index()];
+        if held != hs.prev_pose.map(|(p, ..)| p) {
+            hs.tip_tracker = crate::prop::HandTracker::default();
+        }
+        if let Some(tip) = tip {
+            hs.tip_tracker.push(real_us, tip);
+        }
+        hs.swing_mm_s = hs.tip_tracker.velocity(t.punch_window_us).length();
+    }
+
+    /// A hand moving at least the punch speed whose fist touched a live foe since last tick, or a
+    /// held prop whose tip moves that fast and touched one, kills it. A melee prop hits with its
+    /// whole length (points along it, each swept since last tick), anything else with its tip.
+    /// Returns whether it hit anything.
     fn punch(&mut self, hand: Hand, events: &mut Vec<Event>) -> bool {
         let t = self.tunables.props;
+        self.track_swing(hand);
         let hs = self.hands[hand.index()];
-        let tip = hs.held.map(|p| (p, self.props[p].tip(&t)));
-        let tip_path = tip.map(|(p, now)| match hs.prev_tip {
-            Some((q, before)) if q == p => (before, now, *t.shape(self.props[p].kind)),
-            _ => (now, now, *t.shape(self.props[p].kind)),
-        });
-        self.hands[hand.index()].prev_tip = tip;
+        let pose = hs.held.map(|p| (p, self.props[p].pos, self.props[p].axis));
+        // Only the same prop's motion counts: one just taken has none yet.
+        let was = match (hs.prev_pose, pose) {
+            (Some((q, pos, axis)), Some((p, ..))) if q == p => Some((pos, axis)),
+            _ => None,
+        };
+        let now = pose.map(|(_, pos, axis)| (pos, axis));
+        let moved = was.zip(now).filter(|(was, now)| was != now);
+        self.hands[hand.index()].prev_pose = pose;
+        self.hands[hand.index()].swept = moved.map(|(was, now)| Motion::new(was, now));
         let velocity = hs.tracker.velocity(t.punch_window_us);
-        if velocity.length() < t.punch_min_speed_mm_s {
+        let fist_fast = velocity.length() >= t.punch_min_speed_mm_s;
+        let swing_fast = pose.is_some() && hs.swing_mm_s >= t.punch_min_speed_mm_s;
+        if !fist_fast && !swing_fast {
             return false;
+        }
+        // The probes: the fist, then points along the held prop (from its far end), each a path
+        // from last tick to now with a radius, and the push it gives.
+        let mut probes = [None; 1 + SWING_POINTS];
+        if fist_fast {
+            probes[0] = Some((hs.prev_pos, hs.frame.pos, t.fist_radius_mm, velocity));
+        }
+        if let (true, Some((p, pos, axis))) = (swing_fast, pose) {
+            let kind = self.props[p].kind;
+            let shape = *t.shape(kind);
+            let (was_pos, was_axis) = was.unwrap_or((pos, axis));
+            let push = hs.tip_tracker.velocity(t.punch_window_us);
+            let points = if kind.is_melee() { SWING_POINTS } else { 1 };
+            let half = i64::from(shape.half_length_mm);
+            for (k, probe) in probes[1..=points].iter_mut().enumerate() {
+                // From +half (the tip) down to -half, evenly.
+                let k = i64::try_from(k).unwrap_or(0);
+                let span = i64::try_from(SWING_POINTS - 1).unwrap_or(1).max(1);
+                let off = half - 2 * half * k / span;
+                let at = |c: Vec3, a: Vec3| c + a.scale(off, DIR_ONE.into());
+                *probe = Some((at(was_pos, was_axis), at(pos, axis), shape.radius_mm, push));
+            }
         }
         let mut hit = false;
         for f in 0..MAX_FOES {
@@ -935,27 +1040,27 @@ impl World {
             if !self.foe_alive(foe) {
                 continue;
             }
-            let fist = (hs.prev_pos, hs.frame.pos, t.fist_radius_mm);
-            let held = tip_path.map(|(a, b, s)| (a, b, s.radius_mm));
             let contact = self
                 .foe_shapes(foe)
                 .into_iter()
                 .flatten()
                 .flat_map(|shape| {
-                    [Some(fist), held]
+                    probes
                         .into_iter()
                         .flatten()
-                        .filter_map(move |(a, b, r)| Some((shape.grown(r).sweep(a, b)?, a, b)))
+                        .filter_map(move |(a, b, r, push)| {
+                            Some((shape.grown(r).sweep(a, b)?, a, b, push))
+                        })
                 })
                 .min_by_key(|c| c.0);
-            if let Some((f, a, b)) = contact {
+            if let Some((f, a, b, push)) = contact {
                 let at = Vec3::lerp(a, b, f.into(), SWEEP_ONE.into());
                 events.push(Event::TargetPunched {
                     hand,
                     target: foe,
                     at,
                 });
-                self.kill(foe, KillCause::Punched, at, velocity, events);
+                self.kill(foe, KillCause::Punched, at, push, events);
                 hit = true;
             }
         }
@@ -1121,6 +1226,8 @@ impl World {
 
     /// Kills each foe a bullet hit, and the player if a bullet hit them.
     fn apply_hits(&mut self, hits: &Hits, events: &mut Vec<Event>) {
+        // A deflection is an action, late in the tick (as an SMG round is): the next tick's burst.
+        self.carried_action |= hits.deflected;
         for (f, hit) in hits.foes.iter().enumerate() {
             if let Some((at, impulse)) = *hit {
                 self.kill(Foe::from_index(f), KillCause::Shot, at, impulse, events);
@@ -1129,6 +1236,15 @@ impl World {
         if let Some((bullet, part)) = hits.player {
             self.kill_player(DeathCause::Shot { bullet, part }, events);
         }
+    }
+
+    /// Which hands hold a melee prop swung fast enough to deflect bullets this tick.
+    fn deflectors(&self) -> [bool; 2] {
+        let t = &self.tunables.props;
+        self.hands.map(|hs| {
+            hs.held.is_some_and(|p| self.props[p].kind.is_melee())
+                && hs.swing_mm_s >= t.deflect_min_speed_mm_s
+        })
     }
 
     /// Kills a foe if it is alive, and stops bullets and props hitting it. An enemy drops its gun,
@@ -1292,10 +1408,16 @@ impl World {
                     events.push(Event::TurretFired { bullet: slot });
                     // Fly it from the moment it was fired, not from the end of the tick.
                     let late = now - fired_at;
-                    let targets = &self.targets[..self.target_count];
-                    if let Some(hit) = self.bullets.advance_grid(slot, late, &self.walls, targets) {
-                        events.push(bullet_event(hit, &self.target_ids, &mut hits));
-                    }
+                    let deflect = self.deflectors();
+                    let (walls, targets) = (&self.walls, &self.targets[..self.target_count]);
+                    let (ids, t) = (&self.target_ids, &self.tunables.props);
+                    self.bullets
+                        .advance_grid_turning(slot, late, walls, targets, |hit| {
+                            let (event, turn) =
+                                bullet_event(hit, targets, ids, deflect, t, &mut hits);
+                            events.push(event);
+                            turn
+                        });
                 }
                 Err(_) => events.push(Event::BulletRefused),
             }
@@ -1461,11 +1583,12 @@ enum PropContact {
 }
 
 /// What a batch of bullets hit, to act on after reporting: per foe, the first hit's point and the
-/// bullet's velocity; the first hit on the player.
+/// bullet's velocity; the first hit on the player; whether any was deflected.
 #[derive(Clone, Copy, Debug, Default)]
 struct Hits {
     foes: [Option<(Vec3, Vec3)>; MAX_FOES],
     player: Option<(usize, BodyPart)>,
+    deflected: bool,
 }
 
 /// Moves a prop's centre `p` out of every level box it is in (grown by its `radius`), along the
@@ -1528,15 +1651,38 @@ fn player_targets(body: &PlayerBody, eyes: Vec3) -> [Target; 2] {
     t
 }
 
-/// The event for a bullet's hit; notes a hit on a foe or the player in `hits`.
-fn bullet_event(hit: BulletHit, ids: &[TargetId], hits: &mut Hits) -> Event {
+/// The event for a bullet's hit; notes a hit on a foe or the player in `hits`. A hit on a held
+/// prop of a hand in `deflect` (`targets[i]` is its shape) is a deflection: the bullet is turned
+/// off the prop's surface and becomes the player's, so it can't hit that prop (or the player)
+/// again.
+fn bullet_event(
+    hit: BulletHit,
+    targets: &[Target],
+    ids: &[TargetId],
+    deflect: [bool; 2],
+    t: &PropTunables,
+    hits: &mut Hits,
+) -> (Event, Option<Redirect>) {
     let (bullet, at) = (hit.slot, hit.at);
-    match hit.struck {
+    let event = match hit.struck {
         Struck::Wall(wall) => Event::BulletHitWall { bullet, wall, at },
         Struck::Target(i) => match ids[i] {
             TargetId::Body(part) => {
                 hits.player.get_or_insert((bullet, part));
                 Event::PlayerHit { bullet, part, at }
+            }
+            TargetId::Held(hand, _) if deflect[hand.index()] => {
+                hits.deflected = true;
+                let turn = Redirect {
+                    velocity: deflect_velocity(hit.velocity, hit.touched, &targets[i].shape, t),
+                    owner: Team::Player,
+                };
+                let event = Event::BulletDeflected {
+                    bullet,
+                    at,
+                    by_hand: hand,
+                };
+                return (event, Some(turn));
             }
             TargetId::Held(hand, prop) => Event::BulletBlocked {
                 bullet,
@@ -1549,7 +1695,31 @@ fn bullet_event(hit: BulletHit, ids: &[TargetId], hits: &mut Hits) -> Event {
                 Event::TargetShot { bullet, target, at }
             }
         },
-    }
+    };
+    (event, None)
+}
+
+/// A bullet at `velocity` deflected where it touched `shape` (grown by its radius) at `at`, as
+/// `shape` stands now (if it was swung there, the side the bullet met it on):
+/// reflected about the surface's normal there, at `deflect_speed_permille` of its speed. A bullet
+/// not moving into the surface (the prop was swung onto it from behind) leaves along the
+/// normal; one on the prop's axis, where there is no normal, goes straight back.
+fn deflect_velocity(velocity: Vec3, at: Vec3, shape: &Shape, t: &PropTunables) -> Vec3 {
+    let speed = div_round(
+        i128::from(velocity.length()) * i128::from(t.deflect_speed_permille),
+        1_000,
+    );
+    let normal = at - shape.nearest_core_point(at);
+    let into = velocity.dot(normal); // Negative when moving into the surface.
+    let out = if normal == Vec3::ZERO {
+        Vec3::ZERO - velocity
+    } else if into < 0 {
+        let nn = i64::try_from(normal.length_sq()).unwrap_or(i64::MAX);
+        velocity - normal.scale(2 * into, nn)
+    } else {
+        normal
+    };
+    out.with_length(saturate_i32(speed))
 }
 
 /// 64-bit FNV-1a: a small, fixed hash, so digests don't depend on std's randomized hasher.
@@ -1576,6 +1746,9 @@ impl Hasher for Fnv1a {
 
 #[cfg(test)]
 mod flow_tests;
+
+#[cfg(test)]
+mod melee_tests;
 
 #[cfg(test)]
 mod tests {

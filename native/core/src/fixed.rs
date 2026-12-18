@@ -292,8 +292,155 @@ impl Frame {
     }
 }
 
+/// How a straight rigid thing (a held prop: a centre and an axis) moved over a tick, to see a
+/// moving point from it: [`Motion::carry`] takes a world point as of the tick's start to where it
+/// would be if it had moved with the thing. A point's path seen from the thing is then the
+/// segment from `carry(start)` to its end, against the thing where it is now.
+///
+/// The turn is the smallest one taking the old axis to the new (a roll about the axis can't
+/// matter to a capsule). Opposite axes have no smallest turn, but are the same capsule: from
+/// [`Motion::FLIP_COS`] (about 170°) on, the thing is taken not to have turned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Motion {
+    from: Vec3,
+    to: Vec3,
+    /// The turn's rows, scaled by [`Motion::ONE`]; none if the axis didn't change.
+    turn: Option<[[i64; 3]; 3]>,
+    /// How far the turn moves a point, per mm from the centre (times [`Motion::CHORD_ONE`]),
+    /// rounded up.
+    chord: i64,
+}
+
+impl Motion {
+    /// The turn's scale: the product of two directions of length [`DIR_ONE`].
+    const ONE: i64 = 1 << 28;
+    /// The cosine (times [`Motion::ONE`]) at and below which the axes count as opposite.
+    const FLIP_COS: i64 = -(Self::ONE - Self::ONE / 64);
+    const CHORD_ONE: i64 = 1 << 10;
+
+    /// The motion from a centre and an axis (length [`DIR_ONE`]) to another.
+    #[must_use]
+    pub fn new((from, was): (Vec3, Vec3), (to, axis): (Vec3, Vec3)) -> Self {
+        let cos = was.dot(axis);
+        if was == axis || cos <= Self::FLIP_COS {
+            return Self {
+                from,
+                to,
+                turn: None,
+                chord: 0,
+            };
+        }
+        // Rodrigues: R = cos·I + [w]× + w·wᵀ / (1 + cos), with w = was × axis.
+        let (a, b) = (was.wide(), axis.wide());
+        let w = [
+            a[1] * b[2] - a[2] * b[1],
+            a[2] * b[0] - a[0] * b[2],
+            a[0] * b[1] - a[1] * b[0],
+        ];
+        let sym = |i: usize, j: usize| w[i] * w[j] / (Self::ONE + cos);
+        let turn = [
+            [cos + sym(0, 0), sym(0, 1) - w[2], sym(0, 2) + w[1]],
+            [sym(1, 0) + w[2], cos + sym(1, 1), sym(1, 2) - w[0]],
+            [sym(2, 0) - w[1], sym(2, 1) + w[0], cos + sym(2, 2)],
+        ];
+        Self {
+            from,
+            to,
+            turn: Some(turn),
+            // A turn by θ moves a point by at most 2·sin(θ/2) of its distance: so far the axis's
+            // own end moved.
+            chord: i64::from((axis - was).length() + 2) * Self::CHORD_ONE / i64::from(DIR_ONE) + 1,
+        }
+    }
+
+    /// Whether a path from `p0` to `p1` surely stays more than `ball` mm from the thing's centre
+    /// all along, as seen from the thing (from `carry(p0)` to `p1`): a quick reject, with no
+    /// turning and no roots.
+    ///
+    /// That path's ends are `d0 = |p0 - from|` and `d1 = |p1 - to|` from the centre, and it is at
+    /// most `L = slide + chord·d0` long, so it comes no nearer than √(min(d0, d1)² - L²/4); and
+    /// `L² ≤ 2·slide² + 2·chord²·d0²`.
+    #[must_use]
+    pub fn misses(&self, p0: Vec3, p1: Vec3, ball: i32) -> bool {
+        const FAR: i32 = 1 << 20; // A kilometre: past it the squares below could overflow.
+        let near = |p: Vec3| p.x.abs().max(p.y.abs()).max(p.z.abs()) < FAR;
+        if !(near(p0) && near(p1) && near(self.from) && near(self.to)) {
+            return false;
+        }
+        let (d0, d1) = (p0 - self.from, p1 - self.to);
+        let slide = d1 - d0;
+        let (sq0, sq1) = (d0.dot(d0), d1.dot(d1));
+        let turn = (sq0 >> 10) + 1; // Rounded up; times chord², scaled by 2^20, is within 2^64.
+        let half_sq = (slide.dot(slide) + ((turn * self.chord * self.chord) >> 10) + 2) / 2;
+        let ball = i64::from(ball) + 4; // 4 mm cover `carry`'s rounding.
+        sq0.min(sq1) - half_sq > ball * ball
+    }
+
+    /// Where the point `p` would be had it moved along. Exact to about a millimetre within 10 m.
+    /// The millimetre holds for turns under 90 degrees; near the 170 degree flip rounding can reach
+    /// about 30 mm at several metres, a turn no real tick makes.
+    #[must_use]
+    pub fn carry(&self, p: Vec3) -> Vec3 {
+        let d = p - self.from;
+        let Some(turn) = &self.turn else {
+            return self.to + d;
+        };
+        let d = d.wide();
+        let f = |r: &[i64; 3]| {
+            let sum = r[0] * d[0] + r[1] * d[1] + r[2] * d[2];
+            saturate_i32(((sum + Self::ONE / 2) >> 28).into())
+        };
+        self.to + Vec3::new(f(&turn[0]), f(&turn[1]), f(&turn[2]))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_motion_carries_points_along() {
+        let d = |x: i32, y: i32, z: i32| Vec3::new(x, y, z).with_length(DIR_ONE);
+        let (from, to) = (Vec3::new(100, 200, 300), Vec3::new(-50, 220, 310));
+        let near = |a: Vec3, b: Vec3| assert!((a - b).length() <= 1, "{a:?} {b:?}");
+        // Slid only (parallel axes): exact.
+        let m = Motion::new((from, d(1, 2, 3)), (to, d(1, 2, 3)));
+        assert_eq!(m.carry(from + Vec3::new(7, 8, 9)), to + Vec3::new(7, 8, 9));
+        // A quarter turn from x to y: x goes to y, y to -x, z stays.
+        let m = Motion::new((from, d(1, 0, 0)), (to, d(0, 1, 0)));
+        near(
+            m.carry(from + Vec3::new(400, 0, 0)),
+            to + Vec3::new(0, 400, 0),
+        );
+        near(
+            m.carry(from + Vec3::new(0, 400, 0)),
+            to + Vec3::new(-400, 0, 0),
+        );
+        near(
+            m.carry(from + Vec3::new(0, 0, 400)),
+            to + Vec3::new(0, 0, 400),
+        );
+        // Any turn: the axis's own points land on the new axis, distances are kept, and points on
+        // the turn's axis stay.
+        let axes = [d(3, 1, -2), d(-1, 5, 2), d(0, -1, 4), d(-7, -2, 1)];
+        for was in axes {
+            for now in axes {
+                let m = Motion::new((from, was), (to, now));
+                let on = |a: Vec3, mm: i64| a.scale(mm, DIR_ONE.into());
+                near(m.carry(from + on(was, 380)), to + on(now, 380));
+                near(m.carry(from - on(was, 380)), to - on(now, 380));
+                let p = Vec3::new(5_000, -700, 2_000);
+                let moved = m.carry(from + p) - to;
+                assert!((moved.length() - p.length()).abs() <= 2, "{moved:?}");
+                let hinge = was.cross_dir(now).with_length(1_000);
+                near(m.carry(from + hinge), to + hinge);
+            }
+        }
+        // Opposite, or all but: the same capsule, so it only slid.
+        for now in [d(-1, 0, 0), d(-1_000, 1, 0)] {
+            let m = Motion::new((from, d(1, 0, 0)), (to, now));
+            assert_eq!(m.carry(from + Vec3::new(7, 8, 9)), to + Vec3::new(7, 8, 9));
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -442,5 +589,48 @@ mod tests {
         assert_eq!(v.travel(2 * hour), Vec3::new(i32::MAX, i32::MIN, 7_200));
         assert_eq!(v.travel(2 * US_PER_S), Vec3::new(1_000_000, -1_000_000, 2));
         assert_eq!(Vec3::new(4_000, 0, 0).travel(8_333), Vec3::new(33, 0, 0));
+    }
+
+    #[test]
+    fn a_motions_quick_reject_only_rejects_misses() {
+        use crate::shape::sweep_sphere;
+        use crate::test_rng::Lcg;
+        let mut rng = Lcg(0xba11);
+        let span =
+            |rng: &mut Lcg, s: i32| Vec3::new(rng.range(-s, s), rng.range(-s, s), rng.range(-s, s));
+        let (mut rejected, mut hits, mut misses) = (0, 0, 0);
+        for _ in 0..100_000 {
+            let was = match span(&mut rng, 1_000).with_length(DIR_ONE) {
+                Vec3::ZERO => continue,
+                a => a,
+            };
+            let wobble = rng.pick(&[0, 2_000, 8_000, 30_000]);
+            let axis = match (was + span(&mut rng, wobble)).with_length(DIR_ONE) {
+                Vec3::ZERO => continue,
+                a => a,
+            };
+            let from = span(&mut rng, 1_000);
+            let slide = rng.pick(&[5, 200, 1_000]);
+            let to = from + span(&mut rng, slide);
+            let m = Motion::new((from, was), (to, axis));
+            let far = rng.pick(&[500, 2_000, 8_000]);
+            let p0 = from + span(&mut rng, far);
+            let step = rng.pick(&[30, 300, 6_000]);
+            let p1 = p0 + span(&mut rng, step);
+            let ball = rng.range(50, 500);
+            let hit = sweep_sphere(m.carry(p0), p1, to, ball).is_some();
+            if m.misses(p0, p1, ball) {
+                assert!(!hit, "{m:?} {p0:?} {p1:?} {ball}");
+                rejected += 1;
+            } else if hit {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
+        }
+        assert!(
+            rejected > 20_000 && hits > 5_000,
+            "{rejected} {hits} {misses}"
+        );
     }
 }

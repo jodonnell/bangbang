@@ -6,7 +6,7 @@
 //! tick) flies exactly as far as it should, with no rounding drift.
 
 use crate::broad::{first_box_hit_linear, BoxGrid};
-use crate::fixed::Vec3;
+use crate::fixed::{Motion, Vec3};
 use crate::shape::{Aabb, Shape, MAX_SWEEP_MM, SWEEP_ONE};
 
 /// How many bullets can be alive at once. The plan's stress case is 300.
@@ -58,8 +58,35 @@ pub struct BulletHit {
     pub slot: usize,
     pub struck: Struck,
     pub at: Vec3,
+    /// Where it touched what it struck, as that stands now: `at`, unless that moved during the
+    /// step (see [`Mover`]).
+    pub touched: Vec3,
     /// The bullet's velocity (mm/s): which way the hit pushes.
     pub velocity: Vec3,
+}
+
+/// A target that moved over the step (a swung prop): `motion` took it to where its
+/// [`Target::shape`] is. Bullets are swept against it as seen from it, so however far it moves in
+/// a step it neither jumps over a bullet nor meets it from the wrong side. (Seen from a turning
+/// target the path is a curve; it is swept as a straight line, some 9 mm off at worst for a bat
+/// swung at 20 m/s.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mover {
+    /// Its index in the targets.
+    pub target: usize,
+    pub motion: Motion,
+    /// No point of its shape is farther than this from the motion's centre, in mm.
+    pub ball: i32,
+}
+
+/// How a bullet that hit something goes on, when the step's caller turns it (a deflection): it
+/// flies on from the contact point with this velocity and owner for the rest of the step, as a new
+/// flight (its age, and so its lifetime, start again there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Redirect {
+    /// In mm/s.
+    pub velocity: Vec3,
+    pub owner: Team,
 }
 
 /// The most targets whose bounds a step computes once, up front. With more, each sweep makes the
@@ -68,6 +95,12 @@ const BOUNDS_CAP: usize = 16;
 const NO_BOUNDS: Aabb = Aabb {
     min: Vec3::ZERO,
     max: Vec3::ZERO,
+};
+
+/// Bounds that overlap nothing.
+const NOWHERE: Aabb = Aabb {
+    min: Vec3::new(i32::MAX, i32::MAX, i32::MAX),
+    max: Vec3::new(i32::MIN, i32::MIN, i32::MIN),
 };
 
 /// The walls a step sweeps against: a plain list (every box tested), or the level's grid (only
@@ -83,6 +116,28 @@ impl Walls<'_> {
         match self {
             Self::List(boxes) => first_box_hit_linear(boxes, p0, p1),
             Self::Grid(grid) => grid.first_hit(p0, p1),
+        }
+    }
+}
+
+/// What a bullet's path is swept against in a step.
+#[derive(Clone, Copy, Debug)]
+struct Scene<'a> {
+    walls: Walls<'a>,
+    targets: &'a [Target],
+    /// Each target's bounds grown by the bullet's radius, if computed up front.
+    reach: Option<&'a [Aabb]>,
+    /// The targets that moved over the step.
+    movers: &'a [Option<Mover>],
+}
+
+impl<'a> Scene<'a> {
+    fn still(walls: Walls<'a>, targets: &'a [Target]) -> Self {
+        Self {
+            walls,
+            targets,
+            reach: None,
+            movers: &[],
         }
     }
 }
@@ -166,9 +221,12 @@ impl BulletPool {
         dt_us: i64,
         boxes: &[Aabb],
         targets: &[Target],
-        on_hit: impl FnMut(BulletHit),
+        mut on_hit: impl FnMut(BulletHit),
     ) {
-        self.step_walls(dt_us, Walls::List(boxes), targets, on_hit);
+        self.step_scene(dt_us, Scene::still(Walls::List(boxes), targets), |h| {
+            on_hit(h);
+            None
+        });
     }
 
     /// [`BulletPool::step`] against the level's grid of boxes: the same hits, faster.
@@ -177,32 +235,59 @@ impl BulletPool {
         dt_us: i64,
         grid: &BoxGrid,
         targets: &[Target],
-        on_hit: impl FnMut(BulletHit),
-    ) {
-        self.step_walls(dt_us, Walls::Grid(grid), targets, on_hit);
-    }
-
-    fn step_walls(
-        &mut self,
-        dt_us: i64,
-        walls: Walls<'_>,
-        targets: &[Target],
         mut on_hit: impl FnMut(BulletHit),
     ) {
+        self.step_scene(dt_us, Scene::still(Walls::Grid(grid), targets), |h| {
+            on_hit(h);
+            None
+        });
+    }
+
+    /// [`BulletPool::step_grid`], where `on_hit` may turn a bullet instead of stopping it: it then
+    /// flies on from the contact point for the rest of the step (see [`Redirect`]), swept as
+    /// before, so it can't tunnel. A bullet turns at most once a step: the hit that ends its
+    /// turned flight stops it, whatever `on_hit` answers. Turning a bullet to the team of what it
+    /// hit is what keeps it from hitting that again. `movers` are the targets that moved over the
+    /// step, for bullets alive since its start; a turned flight goes on against them where they
+    /// are now.
+    pub fn step_grid_turning(
+        &mut self,
+        dt_us: i64,
+        grid: &BoxGrid,
+        targets: &[Target],
+        movers: &[Option<Mover>],
+        on_hit: impl FnMut(BulletHit) -> Option<Redirect>,
+    ) {
+        let scene = Scene {
+            movers,
+            ..Scene::still(Walls::Grid(grid), targets)
+        };
+        self.step_scene(dt_us, scene, on_hit);
+    }
+
+    fn step_scene(
+        &mut self,
+        dt_us: i64,
+        scene: Scene<'_>,
+        mut on_hit: impl FnMut(BulletHit) -> Option<Redirect>,
+    ) {
         // Each target's grown bounds, once for the whole pool rather than per bullet.
+        let targets = scene.targets;
         let mut bounds = [NO_BOUNDS; BOUNDS_CAP];
         let reach = if targets.len() <= BOUNDS_CAP {
             for (b, t) in bounds.iter_mut().zip(targets) {
                 *b = t.shape.grown(self.radius).bounds();
             }
+            for m in scene.movers.iter().flatten() {
+                bounds[m.target] = NOWHERE;
+            }
             Some(&bounds[..targets.len()])
         } else {
             None
         };
+        let scene = Scene { reach, ..scene };
         for slot in 0..self.slots.len() {
-            if let Some(hit) = self.advance_walls(slot, dt_us, walls, targets, reach) {
-                on_hit(hit);
-            }
+            self.advance_scene(slot, dt_us, scene, &mut on_hit);
         }
     }
 
@@ -215,7 +300,13 @@ impl BulletPool {
         boxes: &[Aabb],
         targets: &[Target],
     ) -> Option<BulletHit> {
-        self.advance_walls(slot, dt_us, Walls::List(boxes), targets, None)
+        let mut hit = None;
+        let scene = Scene::still(Walls::List(boxes), targets);
+        self.advance_scene(slot, dt_us, scene, &mut |h| {
+            hit = Some(h);
+            None
+        });
+        hit
     }
 
     /// [`BulletPool::advance`] against the level's grid of boxes: the same hit, faster.
@@ -226,57 +317,114 @@ impl BulletPool {
         grid: &BoxGrid,
         targets: &[Target],
     ) -> Option<BulletHit> {
-        self.advance_walls(slot, dt_us, Walls::Grid(grid), targets, None)
+        let mut hit = None;
+        let scene = Scene::still(Walls::Grid(grid), targets);
+        self.advance_scene(slot, dt_us, scene, &mut |h| {
+            hit = Some(h);
+            None
+        });
+        hit
     }
 
-    fn advance_walls(
+    /// [`BulletPool::advance_grid`], turning as [`BulletPool::step_grid_turning`] does: every hit
+    /// (at most two, a turn and the end of the turned flight) goes to `on_hit`. For a bullet fired
+    /// mid-step, so against every target where it is now.
+    pub fn advance_grid_turning(
         &mut self,
         slot: usize,
         dt_us: i64,
-        walls: Walls<'_>,
+        grid: &BoxGrid,
         targets: &[Target],
-        reach: Option<&[Aabb]>,
-    ) -> Option<BulletHit> {
-        let b = self.slots[slot];
-        if !b.alive || dt_us <= 0 {
-            return None;
-        }
-        let age = (b.age_us + dt_us).min(self.lifetime_us);
-        let end = b.origin + b.velocity.travel(age);
-        if let Some((struck, at)) = self.first_contact(b.pos, end, b.owner, walls, targets, reach) {
-            let b = &mut self.slots[slot];
-            b.pos = at;
-            b.age_us = age;
-            b.alive = false;
-            self.live -= 1;
-            return Some(BulletHit {
-                slot,
-                struck,
-                at,
-                velocity: b.velocity,
-            });
-        }
-        let b = &mut self.slots[slot];
-        b.pos = end;
-        b.age_us = age;
-        if age >= self.lifetime_us {
-            b.alive = false;
-            self.live -= 1;
-        }
-        None
+        mut on_hit: impl FnMut(BulletHit) -> Option<Redirect>,
+    ) {
+        let scene = Scene::still(Walls::Grid(grid), targets);
+        self.advance_scene(slot, dt_us, scene, &mut on_hit);
     }
 
-    /// The first thing the path `from`→`to` touches, and where. Long paths are swept in pieces no
-    /// longer than [`MAX_SWEEP_MM`], so a step of any length is checked along its whole length.
+    fn advance_scene(
+        &mut self,
+        slot: usize,
+        dt_us: i64,
+        mut scene: Scene<'_>,
+        on_hit: &mut impl FnMut(BulletHit) -> Option<Redirect>,
+    ) {
+        let mut dt_us = dt_us;
+        let mut turned = false;
+        loop {
+            let b = self.slots[slot];
+            if !b.alive || dt_us <= 0 {
+                return;
+            }
+            let age = (b.age_us + dt_us).min(self.lifetime_us);
+            let end = b.origin + b.velocity.travel(age);
+            let Some(contact) = self.first_contact(b.pos, end, b.owner, scene) else {
+                let b = &mut self.slots[slot];
+                b.pos = end;
+                b.age_us = age;
+                if age >= self.lifetime_us {
+                    b.alive = false;
+                    self.live -= 1;
+                }
+                return;
+            };
+            let at = contact.at;
+            let hit = BulletHit {
+                slot,
+                struck: contact.struck,
+                at,
+                touched: contact.touched,
+                velocity: b.velocity,
+            };
+            match on_hit(hit) {
+                Some(turn) if !turned => {
+                    // The rest of the step, from the moment of contact.
+                    let (num, den) = contact.along;
+                    let flown = i128::from(age - b.age_us) * i128::from(num) / i128::from(den);
+                    let flown = i64::try_from(flown).unwrap_or(age - b.age_us);
+                    dt_us = age - (b.age_us + flown);
+                    turned = true;
+                    // From here on in world space: the movers' part of the step is done (and with
+                    // it the bounds that leave them out).
+                    scene.movers = &[];
+                    scene.reach = None;
+                    self.slots[slot] = Bullet {
+                        origin: at,
+                        velocity: turn.velocity,
+                        age_us: 0,
+                        pos: at,
+                        owner: turn.owner,
+                        alive: true,
+                    };
+                }
+                _ => {
+                    let b = &mut self.slots[slot];
+                    b.pos = at;
+                    b.age_us = age;
+                    b.alive = false;
+                    self.live -= 1;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The first thing the path `from`→`to` touches. Long paths are swept in pieces no longer than
+    /// [`MAX_SWEEP_MM`], so a step of any length is checked along its whole length. Against a
+    /// [`Mover`] the path is swept as seen from it, cut into the same pieces, so every contact is
+    /// a fraction of the same step.
     fn first_contact(
         &self,
         from: Vec3,
         to: Vec3,
         owner: Team,
-        walls: Walls<'_>,
-        targets: &[Target],
-        reach: Option<&[Aabb]>,
-    ) -> Option<(Struck, Vec3)> {
+        scene: Scene<'_>,
+    ) -> Option<Contact> {
+        let Scene {
+            walls,
+            targets,
+            reach,
+            movers,
+        } = scene;
         // One piece (the usual case, a tick's flight) when the length is under a piece: its ends
         // are then exactly `from` and `to`, so the lerps and the square root are skipped.
         let max = u64::from(MAX_SWEEP_MM.unsigned_abs());
@@ -286,6 +434,7 @@ impl BulletPool {
             let len = i64::from((to - from).length());
             (len / i64::from(MAX_SWEEP_MM) + 1).max(1)
         };
+        let one = i64::from(SWEEP_ONE);
         for k in 0..pieces {
             let (p0, p1) = if pieces == 1 {
                 (from, to)
@@ -301,23 +450,65 @@ impl BulletPool {
                 .iter()
                 .enumerate()
                 .filter(|(_, t)| t.team != owner)
-                // The sweep's own first reject, with the bounds computed once per step.
+                // The sweep's own first reject, with the bounds computed once per step. A mover's
+                // are empty (it is swept below); with no bounds it is left out by index.
                 .filter(|(i, _)| reach.is_none_or(|r| r[*i].overlaps(&seg)))
+                .filter(|(i, _)| {
+                    reach.is_some() || !movers.iter().flatten().any(|m| m.target == *i)
+                })
                 .filter_map(|(i, t)| {
                     Some((t.shape.grown(self.radius).sweep(p0, p1)?, Struck::Target(i)))
                 });
             // The earliest contact; on a tie the first listed (walls before targets).
-            let first =
+            let mut first =
                 wall.into_iter()
                     .chain(hittable)
                     .reduce(|best, next| if next.0 < best.0 { next } else { best });
+            let mut touched = None;
+            for m in movers.iter().flatten() {
+                let target = &targets[m.target];
+                if target.team == owner || m.motion.misses(from, to, m.ball + self.radius) {
+                    continue;
+                }
+                // The same piece, as seen from the target.
+                let start = m.motion.carry(from);
+                let q0 = Vec3::lerp(start, to, k, pieces);
+                let q1 = Vec3::lerp(start, to, k + 1, pieces);
+                let Some(t) = target.shape.grown(self.radius).sweep(q0, q1) else {
+                    continue;
+                };
+                let sooner = first.is_none_or(|(best, struck)| match struck {
+                    Struck::Target(i) if i > m.target => t <= best,
+                    _ => t < best,
+                });
+                if sooner {
+                    first = Some((t, Struck::Target(m.target)));
+                    touched = Some(Vec3::lerp(q0, q1, t.into(), one));
+                }
+            }
             if let Some((t, struck)) = first {
-                let at = Vec3::lerp(p0, p1, t.into(), SWEEP_ONE.into());
-                return Some((struck, at));
+                let at = Vec3::lerp(p0, p1, t.into(), one);
+                return Some(Contact {
+                    struck,
+                    at,
+                    touched: touched.unwrap_or(at),
+                    along: (k * one + i64::from(t), pieces * one),
+                });
             }
         }
         None
     }
+}
+
+/// What a path first touches.
+#[derive(Clone, Copy, Debug)]
+struct Contact {
+    struck: Struck,
+    /// See [`BulletHit`].
+    at: Vec3,
+    touched: Vec3,
+    /// How far along the whole path, as a fraction: a numerator over a denominator.
+    along: (i64, i64),
 }
 
 #[cfg(test)]
@@ -617,6 +808,7 @@ mod tests {
                     slot,
                     struck,
                     at,
+                    touched: at,
                     velocity: s.velocity,
                 });
                 continue;
@@ -789,5 +981,323 @@ mod tests {
             pool.spawn(v(0, 0, 0), v(1, 0, 0), Team::Enemy),
             Err(PoolFull)
         );
+    }
+
+    fn sphere(x: i32, radius: i32, team: Team) -> Target {
+        Target {
+            shape: Shape::Sphere {
+                center: v(x, 0, 0),
+                radius,
+            },
+            team,
+        }
+    }
+
+    #[test]
+    fn a_turned_bullet_flies_on_for_the_rest_of_the_step() {
+        // 10 m/s at a sphere grown to 100 mm at x = 1000: contact at x = 900, 90 ms into a 200 ms
+        // step. Turned straight back, it flies the other 110 ms from there.
+        let targets = [sphere(1_000, 85, Team::Player)];
+        let back = |h: BulletHit| {
+            Some(Redirect {
+                velocity: Vec3::ZERO - h.velocity,
+                owner: Team::Player,
+            })
+        };
+        let grid = BoxGrid::new(&[]);
+        let mut pool = BulletPool::new(2, 15, 60_000_000);
+        let slot = pool
+            .spawn(v(0, 0, 0), v(10_000, 0, 0), Team::Enemy)
+            .unwrap();
+        let mut hits = Vec::new();
+        pool.step_grid_turning(200_000, &grid, &targets, &[], |h| {
+            hits.push(h);
+            back(h)
+        });
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].struck, Struck::Target(0));
+        assert!(
+            (hits[0].at - v(900, 0, 0)).length() <= 1,
+            "{:?}",
+            hits[0].at
+        );
+        let b = pool.slots()[slot];
+        assert!(b.alive);
+        assert_eq!(pool.live(), 1);
+        assert_eq!(b.owner, Team::Player);
+        assert_eq!(b.origin, hits[0].at);
+        assert_eq!(b.velocity, v(-10_000, 0, 0));
+        assert!((b.age_us - 110_000).abs() <= 1, "{}", b.age_us);
+        assert!((b.pos - v(-200, 0, 0)).length() <= 1, "{:?}", b.pos);
+        // Its own team now: it passes back through the sphere it turned off.
+        let mut more = Vec::new();
+        pool.step_grid_turning(200_000, &grid, &targets, &[], |h| {
+            more.push(h);
+            None
+        });
+        assert!(more.is_empty(), "{more:?}");
+        // With a wall behind, the turned flight ends on it within the same step: no tunnelling.
+        let boxes = [wall_at_x(-150)];
+        let grid = BoxGrid::new(&boxes);
+        let mut pool = BulletPool::new(2, 15, 60_000_000);
+        pool.spawn(v(0, 0, 0), v(10_000, 0, 0), Team::Enemy)
+            .unwrap();
+        let mut hits = Vec::new();
+        pool.step_grid_turning(200_000, &grid, &targets, &[], |h| {
+            hits.push(h);
+            back(h)
+        });
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        assert_eq!(hits[1].struck, Struck::Wall(0));
+        assert!(
+            (hits[1].at - v(-140, 0, 0)).length() <= 1,
+            "{:?}",
+            hits[1].at
+        );
+        assert_eq!(hits[1].velocity, v(-10_000, 0, 0));
+        assert_eq!(pool.live(), 0);
+        assert!(!pool.slots()[0].alive);
+        // The single-bullet advance does the same.
+        let mut single = BulletPool::new(2, 15, 60_000_000);
+        single
+            .spawn(v(0, 0, 0), v(10_000, 0, 0), Team::Enemy)
+            .unwrap();
+        let mut got = Vec::new();
+        single.advance_grid_turning(0, 200_000, &grid, &targets, |h| {
+            got.push(h);
+            back(h)
+        });
+        assert_eq!(got, hits);
+        assert_eq!(single, pool);
+    }
+
+    #[test]
+    fn a_bullet_turns_at_most_once_a_step() {
+        // Turned off the first sphere onto the second (an enemy's, so the turned bullet can hit
+        // it), which asks to turn it again: it stops there.
+        let targets = [
+            sphere(1_000, 85, Team::Player),
+            sphere(-500, 85, Team::Enemy),
+        ];
+        let grid = BoxGrid::new(&[]);
+        let mut pool = BulletPool::new(1, 15, 60_000_000);
+        pool.spawn(v(0, 0, 0), v(10_000, 0, 0), Team::Enemy)
+            .unwrap();
+        let mut hits = Vec::new();
+        pool.step_grid_turning(400_000, &grid, &targets, &[], |h| {
+            hits.push(h);
+            Some(Redirect {
+                velocity: Vec3::ZERO - h.velocity,
+                owner: Team::Player,
+            })
+        });
+        let struck: Vec<Struck> = hits.iter().map(|h| h.struck).collect();
+        assert_eq!(struck, [Struck::Target(0), Struck::Target(1)]);
+        assert!(
+            (hits[1].at - v(-400, 0, 0)).length() <= 1,
+            "{:?}",
+            hits[1].at
+        );
+        assert!(!pool.slots()[0].alive);
+        assert_eq!(pool.live(), 0);
+        assert_eq!(pool.slots()[0].pos, hits[1].at);
+    }
+
+    #[test]
+    fn turning_a_bullet_straight_on_loses_no_time() {
+        // Differential: enemy bullets turned, without changing velocity, into player bullets when
+        // they hit a (player) target fly exactly as player bullets that ignored the targets all
+        // along would have (to within the contact point's rounding): the same walls at the same
+        // places, the same ends, the same positions after each step. Seeded random rooms, as in
+        // the test above, steps long and short. A path that grazes an edge a millimetre off may go
+        // the other way: at most one end in 200.
+        use crate::test_rng::Lcg;
+        let mut rng = Lcg(0x7e57);
+        let span =
+            |rng: &mut Lcg, s: i32| Vec3::new(rng.range(-s, s), rng.range(-s, s), rng.range(-s, s));
+        let (mut turns, mut ends, mut grazes) = (0, 0, 0);
+        for round in 0..200 {
+            let room = rng.pick(&[3_000, 6_000]);
+            // The arena (a closed room), or random boxes.
+            let mut boxes = crate::level::LevelDesc::arena().boxes;
+            if round % 2 == 1 {
+                boxes = (0..rng.pick(&[5, 12, 70]))
+                    .map(|_| {
+                        let c = span(&mut rng, room);
+                        let h = span(&mut rng, 800);
+                        Aabb::from_center(c, Vec3::new(h.x.abs(), h.y.abs(), h.z.abs()))
+                    })
+                    .collect();
+            }
+            let grid = BoxGrid::new(&boxes);
+            let targets: Vec<Target> = (0..rng.pick(&[1, 3, 13]))
+                .map(|i| {
+                    let c = span(&mut rng, room / 2);
+                    let radius = rng.range(1, 300);
+                    let shape = if i % 2 == 0 {
+                        Shape::Sphere { center: c, radius }
+                    } else {
+                        Shape::Capsule {
+                            a: c,
+                            b: c + span(&mut rng, 600),
+                            radius,
+                        }
+                    };
+                    Target {
+                        shape,
+                        team: Team::Player,
+                    }
+                })
+                .collect();
+            let mut turned = BulletPool::new(64, rng.pick(&[0, 15, 120]), 60_000_000);
+            for _ in 0..64 {
+                let speed = rng.pick(&[200, 4_000, 12_000, 400_000]);
+                let at = match rng.pick(&targets).shape {
+                    Shape::Sphere { center, .. } => center,
+                    Shape::Capsule { a, .. } => a,
+                } + span(&mut rng, 300);
+                let from = at + span(&mut rng, 1_500);
+                turned
+                    .spawn(from, (at - from).with_length(speed), Team::Enemy)
+                    .unwrap();
+            }
+            let mut straight = turned.clone();
+            for s in straight.slots.iter_mut() {
+                s.owner = Team::Player;
+            }
+            for _ in 0..4 {
+                let dt = rng.pick(&[8_333, 50_000, 1_000_000]);
+                let mut a = Vec::new();
+                turned.step_grid_turning(dt, &grid, &targets, &[], |h| {
+                    if matches!(h.struck, Struck::Target(_)) {
+                        turns += 1;
+                        Some(Redirect {
+                            velocity: h.velocity,
+                            owner: Team::Player,
+                        })
+                    } else {
+                        a.push(h);
+                        None
+                    }
+                });
+                let mut b = Vec::new();
+                straight.step_grid(dt, &grid, &targets, |h| b.push(h));
+                // Each slot's end this step, if any, in both.
+                let end_of =
+                    |hits: &[BulletHit], slot: usize| hits.iter().find(|h| h.slot == slot).copied();
+                for slot in 0..turned.capacity() {
+                    let (x, y) = (end_of(&a, slot), end_of(&b, slot));
+                    let (p, q) = (turned.slots()[slot], straight.slots()[slot]);
+                    let same = match (x, y) {
+                        (Some(x), Some(y)) => x.struck == y.struck && (x.at - y.at).length() <= 2,
+                        (None, None) => true,
+                        _ => false,
+                    } && p.alive == q.alive
+                        && (p.pos - q.pos).length() <= 2;
+                    ends += usize::from(x.is_some());
+                    if !same {
+                        // A path that grazes an edge or corner can touch it or not a millimetre
+                        // off: rare. Count it and carry on from the turned one's state.
+                        grazes += 1;
+                        straight.slots[slot] = p;
+                        straight.live = turned.live;
+                    }
+                }
+            }
+        }
+        assert!(turns > 1_000 && ends > 1_000, "{turns} {ends}");
+        assert!(grazes * 200 <= ends, "{grazes} of {ends}");
+    }
+
+    #[test]
+    fn a_moving_target_meets_bullets_as_if_it_stood_still() {
+        // A target that slid by `d` over the step, against the same target standing where it ended
+        // and the bullet's start slid by `d` instead: the same contacts, at the same moments.
+        // Steps of one piece and of many, few targets and more than the bounds cover.
+        use crate::test_rng::Lcg;
+        let mut rng = Lcg(0x51de);
+        let span =
+            |rng: &mut Lcg, s: i32| Vec3::new(rng.range(-s, s), rng.range(-s, s), rng.range(-s, s));
+        let grid = BoxGrid::new(&[]);
+        let axis = v(crate::fixed::DIR_ONE, 0, 0);
+        let (mut hits, mut long) = (0, 0);
+        for round in 0..20_000 {
+            let mut targets = vec![sphere(0, 10, Team::Enemy); rng.pick(&[1, 4, 17])];
+            let i = targets.len() - 1;
+            let a = span(&mut rng, 200);
+            targets[i] = Target {
+                shape: Shape::Capsule {
+                    a,
+                    b: a + span(&mut rng, 800),
+                    radius: rng.range(10, 60),
+                },
+                team: Team::Player,
+            };
+            let d = span(&mut rng, 600);
+            let mover = Mover {
+                target: i,
+                motion: Motion::new((Vec3::ZERO, axis), (d, axis)),
+                ball: 4_000,
+            };
+            let far = if round % 4 == 0 { 40_000 } else { 600 };
+            let from = span(&mut rng, far);
+            let to = a + span(&mut rng, 150);
+            let mut pool = BulletPool::new(1, 15, 60_000_000);
+            pool.spawn(from, to - from, Team::Enemy).unwrap();
+            let mut got = None;
+            pool.step_grid_turning(1_000_000, &grid, &targets, &[None, Some(mover)], |h| {
+                got = Some(h);
+                None
+            });
+            let mut still = BulletPool::new(1, 15, 60_000_000);
+            still.spawn(from + d, to - from - d, Team::Enemy).unwrap();
+            let expect = still.advance_grid(0, 1_000_000, &grid, &targets);
+            assert_eq!(got.is_some(), expect.is_some(), "{round}");
+            let (Some(g), Some(e)) = (got, expect) else {
+                continue;
+            };
+            assert_eq!(g.struck, Struck::Target(i));
+            assert!((g.touched - e.at).length() <= 1, "{g:?} {e:?}");
+            // The bullet itself is on its own path, the target's remaining slide short of it.
+            let total = i64::from((to - from - d).length()).max(1);
+            let part = i64::from((e.at - (from + d)).length());
+            let at = Vec3::lerp(from, to, part.min(total), total);
+            assert!((g.at - at).length() <= 4, "{g:?} {at:?}");
+            hits += 1;
+            long += usize::from((to - from).length() > 2 * MAX_SWEEP_MM);
+        }
+        assert!(hits > 2_000 && long > 200, "{hits} {long}");
+    }
+
+    #[test]
+    fn a_turned_flight_goes_on_in_world_space() {
+        // Turned back halfway through the step by a target that didn't move, towards an enemy
+        // that did (it came from far above): the enemy is met where it is now.
+        let targets = [
+            sphere(1_000, 85, Team::Player),
+            sphere(500, 35, Team::Enemy),
+        ];
+        let axis = v(crate::fixed::DIR_ONE, 0, 0);
+        let mover = Mover {
+            target: 1,
+            motion: Motion::new((v(500, 5_000, 0), axis), (v(500, 0, 0), axis)),
+            ball: 35,
+        };
+        let mut pool = BulletPool::new(1, 15, 60_000_000);
+        pool.spawn(v(0, 0, 0), v(10_000, 0, 0), Team::Enemy)
+            .unwrap();
+        let mut hits = Vec::new();
+        let grid = BoxGrid::new(&[]);
+        pool.step_grid_turning(180_000, &grid, &targets, &[Some(mover)], |h| {
+            hits.push(h);
+            Some(Redirect {
+                velocity: -h.velocity,
+                owner: Team::Player,
+            })
+        });
+        let struck: Vec<Struck> = hits.iter().map(|h| h.struck).collect();
+        assert_eq!(struck, [Struck::Target(0), Struck::Target(1)]);
+        assert!((hits[1].at - v(550, 0, 0)).length() <= 1, "{:?}", hits[1]);
+        assert_eq!(hits[1].touched, hits[1].at);
     }
 }
