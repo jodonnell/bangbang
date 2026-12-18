@@ -14,14 +14,15 @@
 # empty capture is reported and never fails the soak (the log buffer may have rolled over on a
 # long one).
 #
-# It does not pause the guardian. A headset lying in a dark room (or not worn) may show a Guardian
-# dialog that takes the app's focus: the app then stops processing frames altogether (on the Quest 3
-# the stream shows a few held rows, then nothing), its soak clock stops with them, it writes no end
-# line, and this tool times out, stops the app and restores the headset. The dialog can also hold
-# the launch before the app reads the flag. Soak in a lit room or with the headset worn.
+# It pauses the guardian for the run (debug.oculus.guardian_pause 1, as pfp's does): an unworn headset
+# loses tracking, and the guardian's dialog (create a playspace, the room is too dark) then takes the
+# focus and stops the app's frames. There is no boundary warning meanwhile: NOBODY WEARS THE HEADSET
+# DURING A SOAK. Only the soak does this; ordinary launches keep the guardian. If a dialog does take
+# the focus, the app writes no end line, and this tool times out, stops it and restores the headset.
 #
-# On every exit, failure, Ctrl-C and TERM included, it puts the proximity sensor back as it found
-# it, or to DISABLED if it found it CLOSE, the state a failed restore leaves (a restore counts only when adb reads the old state back; otherwise it fails and prints the
+# On every exit, failure, Ctrl-C and TERM included, it puts the guardian and the proximity sensor
+# back as it found them, or to on and DISABLED if it found them paused and CLOSE, the state a failed
+# restore leaves (a restore counts only when adb reads the old state back; otherwise it fails and prints the
 # command that restores it), removes the flag file if the app never read it, and stops the app if
 # the run did not finish. It overwrites nothing in DEVICE_LOGS.
 #
@@ -93,6 +94,8 @@ prox_action() {
 	esac
 }
 
+guardian=debug.oculus.guardian_pause
+guardian_was=unset
 prox_was=""
 prox_left=""
 flag_pushed=""
@@ -119,6 +122,16 @@ cleanup() {
 			restore_failed=1
 		fi
 	fi
+	# Restored only when the read after it worked and shows the old value: an empty answer from a dead
+	# adb must not pass for an unset property.
+	if [ "$guardian_was" != unset ]; then
+		if dev setprop "$guardian" "'$guardian_was'" && now=$(dev getprop "$guardian") && [ "$now" = "$guardian_was" ]; then
+			say "guardian back on ($guardian '$now')"
+		else
+			say "could not put $guardian back to '$guardian_was'"
+			restore_failed=1
+		fi
+	fi
 	if [ -n "$prox_was" ]; then
 		if dev am broadcast -a "$prox_broadcast.$(prox_action "$prox_was")" > /dev/null && now=$(prox_state) &&
 			[ "$now" = "$prox_was" ]; then
@@ -134,6 +147,7 @@ cleanup() {
 	fi
 	if [ -n "$restore_failed" ]; then
 		say "the headset is not as it was; restore it with:"
+		[ "$guardian_was" != unset ] && echo "  $ADB shell \"setprop $guardian '$guardian_was'\""
 		[ -n "$prox_was" ] && echo "  $ADB shell am broadcast -a $prox_broadcast.$(prox_action "$prox_was")"
 		[ -n "$flag_left" ] && echo "  $ADB shell run-as $PACKAGE rm -f $flag"
 		status=1
@@ -147,6 +161,17 @@ trap 'exit 143' TERM
 [ "$("$ADB" get-state 2> /dev/null | tr -d '\r')" = device ] || fail "no headset on adb"
 mkdir -p "$DEVICE_LOGS" || fail "cannot make $DEVICE_LOGS"
 rm -f "$SOAK_STREAM_FILE"
+
+# Before the sensor, which wakes the headset and with it the guardian's dialog.
+now=$(dev getprop "$guardian") || fail "cannot read $guardian"
+if [ "$now" = 1 ]; then
+	say "the guardian was already paused, probably left so by an earlier run; it goes back on after this one"
+	now=""
+fi
+guardian_was=$now
+dev setprop "$guardian" 1
+[ "$(dev getprop "$guardian")" = 1 ] || fail "could not pause the guardian"
+say "guardian paused: nobody should wear the headset until this is over"
 
 # Worn, as far as the runtime can tell: an unworn headset sleeps and pauses the app.
 prox_was=$(prox_state)

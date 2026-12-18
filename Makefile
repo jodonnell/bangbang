@@ -213,16 +213,15 @@ quest-reports:
 	ls -l "$(DEVICE_LOGS)"
 
 ## One unattended soak of the installed build (tools/quest_soak.sh, under the headset lock): the
-## proximity sensor closed, the soak flag pushed, the app launched; it plays its schedule for
+## guardian paused, the proximity sensor closed, the soak flag pushed, the app launched; it plays its schedule for
 ## SOAK_SECONDS of display time with the frame stream on, writes the end line and quits; the stream
 ## and the runtime's VrApi lines are pulled into $(DEVICE_LOGS) and the sensor put back. Then
 ## `make drops` on it. SOAK_SCHEDULE: bot (the app's default: the bot plays the arena in a loop),
 ## stress (the stress level at the content caps) or demo. Display switches for that launch only:
 ## MSAA=off|2|4, RES=0.5..2.0 (render scale), FOVEATION=0..3 (fixed: dynamic off unless
 ## FOVEATION_DYNAMIC=on), FOVEATION_DYNAMIC=on|off. SOAK_MAX_LATE=N gates the soak on at most N
-## late frames after the startup grace and at least 600 timed frames (no gate by default). The app
-## can't finish a soak behind a Guardian dialog (a dark room, an unworn headset): it stops
-## processing, writes no end line, and the tool times out.
+## late frames after the startup grace and at least 600 timed frames (no gate by default). The
+## guardian is paused for the run and put back: nobody wears the headset meanwhile.
 SOAK_SECONDS ?= 60
 SOAK_SCHEDULE ?=
 SOAK_MAX_LATE ?=

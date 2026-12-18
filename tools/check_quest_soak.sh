@@ -7,8 +7,8 @@
 # the seconds, schedule and display switches (MSAA, RES, FOVEATION, FOVEATION_DYNAMIC), that the
 # soak copies only its own launch's stream, exactly, and overwrites nothing, that it saves the
 # VrApi lines since the launch beside the stream (and carries on without them), that bad arguments
-# stop it before any adb call, that it never touches the guardian, and that every exit puts the
-# proximity sensor back, removes an unread flag file and stops an unfinished app. Never touches a
+# stop it before any adb call, that the guardian is paused while the app runs, and that every exit
+# puts the guardian and the proximity sensor back, removes an unread flag file and stops an unfinished app. Never touches a
 # real headset.
 set -uo pipefail
 
@@ -30,7 +30,8 @@ unset SOAK_SECONDS SOAK_SCHEDULE SOAK_TIMEOUT MSAA RES FOVEATION FOVEATION_DYNAM
 # writes its launch's stream on the second pidof poll after the launch, as a real launch takes a
 # while, so a soak that took the newest stream without the launch-time filter would find the
 # finished stale launch 900 first. FAIL_RESTORE makes the proximity sensor's restore fail;
-# STUCK_PROX makes it succeed without changing the state, which only the read-back catches. Its
+# FAIL_GUARDIAN makes the guardian's restore fail, and FAIL_GETPROP its first read.
+# STUCK_PROX makes the sensor's succeed without changing the state, which only the read-back catches. Its
 # logcat prints two VrApi lines and another tag's (none with NO_VRAPI).
 stub="$root/adb"
 cat > "$stub" << 'EOF'
@@ -65,6 +66,16 @@ write_launch() {
 case "$*" in
 "run-as $PKG sh -c '"*) cd "$FAKE/app" && eval "exec ${*#"run-as $PKG "}" ;;
 "dumpsys vrpowermanager") echo "Virtual proximity state: $(cat "$FAKE/prox")"; echo "State: x"; exit ;;
+"getprop debug.oculus.guardian_pause")
+	[ -n "${FAIL_GETPROP:-}" ] && exit 1
+	cat "$FAKE/guardian" 2> /dev/null
+	echo
+	exit 0 ;;
+"setprop debug.oculus.guardian_pause "*)
+	value=$(eval "printf %s $3")
+	[ "$value" != 1 ] && [ -n "${FAIL_GUARDIAN:-}" ] && exit 1
+	printf %s "$value" > "$FAKE/guardian"
+	exit 0 ;;
 "dumpsys power") echo "  mWakefulness=Awake"; exit ;;
 "dumpsys vrfocus") printf ' = Window Focus =\n  Process: %s\n' "$PKG"; exit ;;
 "am broadcast -a com.oculus.vrpowermanager.prox_close") echo CLOSE > "$FAKE/prox"; exit ;;
@@ -86,6 +97,7 @@ case "$*" in
 	exit 0 ;;
 "am start -n $PKG/com.godot.game.GodotAppLauncher")
 	cp "$files/soak.json" "$FAKE/flag_seen"
+	cp "$FAKE/guardian" "$FAKE/guardian_at_start"
 	[ "$MODE" = noflag ] || rm "$files/soak.json"
 	echo 0 > "$FAKE/polls"
 	touch "$FAKE/running"
@@ -122,22 +134,23 @@ run_soak() {
 	export FAKE="$root/fake-$2-$runs"
 	mkdir -p "$FAKE/app/files/device_logs" "$FAKE/logs"
 	echo "$1" > "$FAKE/prox"
+	printf %s "${GUARDIAN:-}" > "$FAKE/guardian"
 	printf '{"kind":"soak"}\n{"kind":"end"}\n' > "$FAKE/app/files/device_logs/stream_900.jsonl"
 	echo mine > "$FAKE/logs/user_file.txt"
 	[ -z "${FRESH:-}" ] || rm -r "$FAKE/app/files"
-	out=$(MODE=$2 FAIL_RESTORE=${FAIL_RESTORE:-} STUCK_PROX=${STUCK_PROX:-} SOAK_SECONDS=${SOAK_SECONDS:-} SOAK_SCHEDULE=${SOAK_SCHEDULE:-} \
+	out=$(MODE=$2 FAIL_GUARDIAN=${FAIL_GUARDIAN:-} FAIL_GETPROP=${FAIL_GETPROP:-} FAIL_RESTORE=${FAIL_RESTORE:-} STUCK_PROX=${STUCK_PROX:-} SOAK_SECONDS=${SOAK_SECONDS:-} SOAK_SCHEDULE=${SOAK_SCHEDULE:-} \
 		MSAA=${MSAA:-} RES=${RES:-} FOVEATION=${FOVEATION:-} FOVEATION_DYNAMIC=${FOVEATION_DYNAMIC:-} NO_VRAPI=${NO_VRAPI:-} \
 		ADB="$stub" PACKAGE="$PKG" DEVICE_LOGS="$FAKE/logs" SOAK_STREAM_FILE="$FAKE/stream.txt" \
 		SOAK_POLL=0.2 SOAK_STALL=1 SOAK_TIMEOUT=${SOAK_TIMEOUT:-20} ${limit[@]+"${limit[@]}"} bash "$here/tools/quest_soak.sh" 2>&1)
 	status=$?
 }
 # Common to every exit: the proximity state back to $1, no flag file, the user's file unchanged,
-# the guardian never touched.
+# the guardian on again ($3, unset by default).
 check_restored() {
 	[ "$(cat "$FAKE/prox")" = "$1" ] || fail "$2: proximity left at $(cat "$FAKE/prox"), not $1: $out"
 	[ -e "$FAKE/app/files/soak.json" ] && fail "$2: the flag file was left on the headset: $out"
 	[ "$(cat "$FAKE/logs/user_file.txt")" = mine ] || fail "$2: changed a file in DEVICE_LOGS it did not make"
-	grep -qi -e setprop -e guardian "$FAKE/calls" && fail "$2: touched the guardian: $(grep -i -e setprop -e guardian "$FAKE/calls")"
+	[ "$(cat "$FAKE/guardian")" = "${3:-}" ] || fail "$2: guardian_pause left at '$(cat "$FAKE/guardian")': $out"
 	return 0
 }
 force_stops() { grep -c "^shell am force-stop $PKG$" "$FAKE/calls"; }
@@ -152,6 +165,7 @@ cmp -s "$FAKE/app/files/device_logs/stream_1005.jsonl" "$FAKE/logs/stream_1005.j
 ls "$FAKE/logs" | grep -q -e _900 -e '\.part$' && fail "ok: copied another launch's stream, or left a part: $(ls "$FAKE/logs")"
 [ "$(cat "$FAKE/stream.txt")" = "$FAKE/logs/stream_1005.jsonl" ] || fail "ok: the stream file names $(cat "$FAKE/stream.txt")"
 [ "$(force_stops)" = 1 ] || fail "ok: stopped the app $(force_stops) times, not once before the launch"
+[ "$(cat "$FAKE/guardian_at_start")" = 1 ] || fail "ok: the guardian was not paused while the app ran"
 grep -q "prox_close" "$FAKE/calls" || fail "ok: the proximity sensor was never switched off"
 grep -qx "logcat -d -v epoch -s VrApi -T 1000.000" "$FAKE/calls" || fail "ok: no VrApi capture since the launch: $(grep logcat "$FAKE/calls")"
 [ "$(grep -c 'VrApi.*FPS=' "$FAKE/logs/stream_1005.vrapi.log" 2> /dev/null)" = 2 ] ||
@@ -275,6 +289,23 @@ STUCK_PROX=1 run_soak DISABLED ok
 [ "$(cat "$FAKE/prox")" = CLOSE ] || fail "restore not read back: the stub changed the state"
 echo "$out" | grep -qF "am broadcast -a com.oculus.vrpowermanager.automation_disable" ||
 	fail "restore not read back: does not print the restore command: $out"
+
+# 10a. The guardian: a value of its own comes back; found paused (an earlier run's failed restore), it
+# goes back on; a restore that fails fails the run and prints the command; unreadable, nothing changes.
+GUARDIAN=0 run_soak DISABLED ok
+[ "$status" -eq 0 ] || fail "guardian 0: exited $status: $out"
+check_restored DISABLED "guardian 0" 0
+GUARDIAN=1 run_soak DISABLED ok
+[ "$status" -eq 0 ] || fail "guardian found paused: exited $status: $out"
+check_restored DISABLED "guardian found paused"
+FAIL_GUARDIAN=1 run_soak DISABLED ok
+[ "$status" -ne 0 ] || fail "failed guardian restore: exited 0: $out"
+echo "$out" | grep -qF "shell \"setprop debug.oculus.guardian_pause ''\"" ||
+	fail "failed guardian restore: does not print the restore command: $out"
+[ "$(cat "$FAKE/prox")" = DISABLED ] || fail "failed guardian restore: the sensor was not put back: $out"
+FAIL_GETPROP=1 run_soak DISABLED ok
+[ "$status" -ne 0 ] || fail "unreadable guardian: exited 0: $out"
+grep -q -e setprop -e prox_close "$FAKE/calls" && fail "unreadable guardian: changed the headset: $out"
 
 # 10b. TERM while the app plays: stopped, the sensor back, nothing handed on.
 export FAKE="$root/fake-term"
