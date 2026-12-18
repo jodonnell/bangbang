@@ -1,0 +1,17 @@
+stream: tests/fixtures/drops_stream.jsonl
+setup: game_godot 0.1.0 debug on Quest 3 (Android), gl_compatibility (opengl3); 120 Hz, xr true, msaa 2, render scale 1, foveation 2 (dynamic)
+soak: demo for 60 s; its end line (the app's counts, the startup grace included): 15 frames, 4 late, 1 held; stream cost 1500 ns a frame on average, 9000 ns at most; 0 rows dropped
+frames: 15 rows, 1 unreadable lines skipped; 3 in the 2 s startup grace (1 late); 12 counted after it over 0.00 min
+  on time 5, late 3 (4 refreshes missed), stalled 1, held 1 (no focus), untimed 2
+  late frames a minute: 1440.05
+stages (µs; a row carries the frame before it): median / p97 / max over the counted frames that were not held
+  gt  game tick                 11 /    5000 /    5000
+  pr  rest of process          100 /    7000 /    7000
+  dr  draw (main thread)      1000 /    9000 /    9000
+  rc  render CPU (Godot)       900 /    8000 /    8000
+  rg  render GPU (Godot)        50 /      60 /      60
+  out outside our stages      7223 /   18900 /   18900
+late frames (t: s into the stream; f: the row after the late frame; st: refreshes; the late frame's stages in µs):
+  t 2.025 f 105 st 2: gt 15 pr 120 dr 9000 rc 8000 rg 60 out 7531; biggest dr
+  t 2.067 f 108 st 3: gt 5000 pr 100 dr 1000 rc 900 rg 50 out 18900; biggest gt
+  t 2.117 f 113 st 2: gt 10 pr 7000 dr 1000 rc 900 rg 50 out 8656; biggest pr

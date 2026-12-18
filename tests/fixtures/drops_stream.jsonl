@@ -1,0 +1,19 @@
+{"kind":"setup","format":1,"build":"game_godot 0.1.0 debug","engine":"4.7.2-stable (official)","renderer":"gl_compatibility (opengl3)","device":"Quest 3 (Android)","launch":1800000000,"xr":true,"refresh_hz":120,"msaa":2,"render_scale":1,"foveation":2,"foveation_dynamic":true,"stages":["gt","pr","dr","rc","rg"]}
+{"kind":"soak","schedule":"demo","seconds":60}
+{"f":100,"rd":0,"pd":0,"tk":8333,"fo":1}
+{"f":101,"rd":1000000,"pd":16666,"st":2,"tk":16666,"fo":1,"gt":10,"pr":100,"dr":1000,"rc":900,"rg":50}
+{"f":102,"rd":1991667,"pd":24999,"st":1,"tk":8333,"fo":1,"gt":10,"pr":100,"dr":1000,"rc":900,"rg":50}
+{"f":103,"rd":2000000,"pd":33332,"st":1,"tk":8333,"fo":1,"gt":10,"pr":100,"dr":1000,"rc":900,"rg":50}
+{"f":104,"rd":2008333,"pd":41665,"st":1,"tk":8333,"fo":1,"gt":12,"pr":110,"dr":1100,"rc":950,"rg":50}
+{"f":105,"rd":2024999,"pd":58331,"st":2,"tk":16666,"fo":1,"gt":15,"pr":120,"dr":9000,"rc":8000,"rg":60}
+{"f":106,"rd":2033332,"pd":66664,"st":1,"tk":8333,"fo":1,"gt":11,"pr":105,"dr":1050,"rc":900,"rg":50}
+{"f":107,"rd":2041665,"pd":66664,"st":0,"tk":0,"fo":1,"gt":10,"pr":100,"dr":1000,"rc":900,"rg":50}
+{"f":108,"rd":2066665,"pd":91663,"st":3,"tk":24999,"fo":1,"gt":5000,"pr":100,"dr":1000,"rc":900,"rg":50}
+{"f":109,"rd":2074998,"pd":99996,"st":1,"tk":0,"fo":2,"gt":11,"pr":100,"dr":1000,"rc":900,"rg":50}
+{"f":110,"rd":2083331,"pd":108329,"st":1,"tk":8333,"fo":1,"gt":1,"pr":20,"dr":900,"rc":800,"rg":40}
+{"f":111,"rd":2091664,"tk":8333,"fo":1}
+{"f":112,"rd":2099997,"pd":116662,"st":1,"tk":8333,"fo":1,"gt":12,"pr":100,"dr":1000,"rc":900,"rg":50}
+{"f":113,"rd":2116663,"pd":133328,"st":2,"tk":16666,"fo":1,"gt":10,"pr":7000,"dr":1000,"rc":900,"rg":50}
+{"f":114,"rd":2124996,"pd":141661,"st":1,"tk":8333,"fo":1,"gt":10,"pr":100,"dr":1000,"rc":900,"rg":50}
+{"kind":"end","frames":15,"ticks":14,"on_time":7,"late":4,"stalled":1,"held":1,"untimed":2,"missed_refreshes":5,"elapsed_us":60000000,"dropped_rows":0,"stream_cost_mean_ns":1500,"stream_cost_max_ns":9000}
+{"f":115,"rd":21

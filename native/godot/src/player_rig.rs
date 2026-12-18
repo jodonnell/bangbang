@@ -268,7 +268,7 @@ impl PlayerRig {
 
     /// Whether the headset drives the rig (OpenXR initialized and runs the viewport).
     #[func]
-    fn uses_xr(&self) -> bool {
+    pub(crate) fn uses_xr(&self) -> bool {
         self.xr.is_some()
     }
 
@@ -378,7 +378,7 @@ impl PlayerRig {
 
     /// The display's refresh rate (Hz) as last reported by the session (the target until then).
     #[func]
-    fn refresh_rate(&self) -> f32 {
+    pub(crate) fn refresh_rate(&self) -> f32 {
         self.refresh_hz
     }
 }
@@ -414,6 +414,17 @@ impl PlayerRig {
 }
 
 impl PlayerRig {
+    /// The session's focus as the frame stream records it: unknown (no session has said), focused
+    /// or held.
+    pub(crate) fn stream_focus(&self) -> game_core::frame_stream::Focus {
+        use game_core::frame_stream::Focus as Row;
+        match self.focus {
+            Focus::Unknown => Row::Unknown,
+            Focus::Focused => Row::Focused,
+            Focus::Unfocused => Row::Held,
+        }
+    }
+
     /// The display period (µs): the headset's at its cached refresh rate, or 1/120 s without one.
     pub(crate) fn period_us(&self) -> u32 {
         if self.xr.is_some() {
