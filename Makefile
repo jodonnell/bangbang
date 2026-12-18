@@ -10,7 +10,7 @@ GD_FILES = $$(find . -name '*.gd' -not -path './build/*' -not -path './.godot/*'
 .PHONY: run native-lib native-test native-lint native-format format check-format lint \
 	import check-warnings test smoke screenshots validate windows rename \
 	android-template openxr-vendors quest-apk quest-install quest-log check-headset-lock \
-	check-quest-export
+	check-quest-export quest-reports quest-soak drops check-drops check-quest-soak
 
 ## Names a project made from the template: make rename NAME=my-game
 rename:
@@ -79,7 +79,7 @@ screenshots: native-lib
 
 ## The gate for every change.
 validate: native-lint native-test check-format lint check-warnings test smoke check-headset-lock \
-	check-quest-export
+	check-quest-export check-drops check-quest-soak
 	@echo "validate: all checks passed"
 
 ## The Quest build (README *Quest build*; not part of validate, needs the Android SDK and NDK).
@@ -170,3 +170,51 @@ check-headset-lock:
 ## Self-test for tools/quest_export.sh's APK checks, with a stub Godot; no Godot, Gradle or headset.
 check-quest-export:
 	@tools/check_quest_export.sh
+
+## The headset's measurements (README *Frame stream and soak*). Streams pulled from the headset land
+## here (build/ is gitignored).
+DEVICE_LOGS ?= build/device_logs
+
+## Copies every file in the app's files/device_logs/ (the frame streams) into $(DEVICE_LOGS), under
+## the headset lock. A file already here is replaced by the headset's copy: a stream only grows.
+quest-reports:
+	mkdir -p "$(DEVICE_LOGS)"
+	$(HEADSET_LOCK) sh -c 'files=$$($(ADB) shell run-as $(QUEST_PACKAGE) ls files/device_logs | tr -d "\r") || exit 1; \
+		for f in $$files; do $(ADB) exec-out run-as $(QUEST_PACKAGE) cat files/device_logs/$$f > "$(DEVICE_LOGS)/$$f.part" \
+			&& mv "$(DEVICE_LOGS)/$$f.part" "$(DEVICE_LOGS)/$$f" || exit 1; done'
+	ls -l "$(DEVICE_LOGS)"
+
+## One unattended soak of the installed build (tools/quest_soak.sh, under the headset lock): the
+## proximity sensor closed, the soak flag pushed, the app launched; it plays its schedule (the rig's
+## sway until the game has a world) for SOAK_SECONDS of display time with the frame stream on, writes
+## the end line and quits; the stream is pulled into $(DEVICE_LOGS) and the sensor put back. Then
+## `make drops` on it. SOAK_SCHEDULE names another schedule; SOAK_MAX_LATE=N gates the soak on at
+## most N late frames after the startup grace and at least 600 timed frames (no gate by default).
+## The app can't finish a soak behind a Guardian dialog (a dark room, an unworn headset): it stops
+## processing, writes no end line, and the tool times out.
+SOAK_SECONDS ?= 60
+SOAK_SCHEDULE ?=
+SOAK_MAX_LATE ?=
+quest-soak:
+	mkdir -p build/logs
+	$(HEADSET_LOCK) env ADB="$(ADB)" PACKAGE="$(QUEST_PACKAGE)" DEVICE_LOGS="$(DEVICE_LOGS)" SOAK_SECONDS="$(SOAK_SECONDS)" SOAK_SCHEDULE="$(SOAK_SCHEDULE)" SOAK_STREAM_FILE=build/logs/quest-soak.stream tools/quest_soak.sh
+	$(MAKE) --no-print-directory drops DROPS_STREAM="$$(cat build/logs/quest-soak.stream)" $(if $(SOAK_MAX_LATE),DROPS_GATE=--max-late=$(SOAK_MAX_LATE))
+
+## The drops report over a frame stream (game_core::drops; no Godot): DROPS_STREAM=<path>, by
+## default the newest stream_*.jsonl in $(DEVICE_LOGS) (tools/drops.sh). DROPS_GATE gates it:
+## --max-late=N and --max-stalled=N fail it over N late (stalled) frames after the startup grace,
+## and any gate fails a stream with fewer than --min-frames=N timed frames (600 by default).
+DROPS_STREAM ?=
+DROPS_GATE ?=
+drops:
+	@stream="$${DROPS_STREAM:-$$(ls -t "$(DEVICE_LOGS)"/stream_*.jsonl 2> /dev/null | head -1)}"; \
+	[ -n "$$stream" ] || { echo "drops: no stream in $(DEVICE_LOGS) (make quest-reports, or DROPS_STREAM=path)"; exit 1; }; \
+	RUSTUP_BIN="$(RUSTUP_BIN)" tools/drops.sh "$$stream" $(DROPS_GATE)
+
+## Self-test for the drops report's runner on the fixture stream (tools/check_drops.sh).
+check-drops:
+	@RUSTUP_BIN="$(RUSTUP_BIN)" tools/check_drops.sh
+
+## Self-test for tools/quest_soak.sh with a stub adb (tools/check_quest_soak.sh); no headset.
+check-quest-soak:
+	@tools/check_quest_soak.sh

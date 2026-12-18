@@ -15,6 +15,11 @@
 //!   win, death, restart).
 //! - `pose`: the bridge's float boundary: headset poses (metres, floats) to a tick's integer input.
 //! - `bot`: a scripted player that plays the level through, for tests and headset soaks.
+//! - `frame_stream`: the per-frame stream's rows and lines, and the queue the main thread hands
+//!   them to a writer through.
+//! - `drops`: the drops report over a stream (`make drops`, `src/bin/drops.rs`).
+//! - `soak`: the self-play soak's flag, schedules and clock.
+//! - `json`: a small JSON reader and string writer for the files above.
 
 #[cfg(test)]
 mod alloc_count;
@@ -22,11 +27,15 @@ pub mod bot;
 pub mod bullet;
 pub mod clock;
 pub mod display;
+pub mod drops;
 pub mod enemy;
 pub mod fixed;
+pub mod frame_stream;
+pub mod json;
 pub mod level;
 pub mod pose;
 pub mod prop;
 pub mod shape;
+pub mod soak;
 pub mod weapon;
 pub mod world;

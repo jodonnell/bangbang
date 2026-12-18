@@ -14,15 +14,34 @@
 //!
 //! While the XR session has no focus (a system menu, Guardian) no tick runs; those frames are
 //! counted on their own. A tick samples the input, then steps the game world with it
-//! (`GameWorld`, the `World` child: the core's world and its views) and counts. After 10 s of ticks
-//! it logs once how the frames went.
+//! (`GameWorld`, the `World` child: the core's world and its views) and counts. After 10 s of ticks it logs once how the frames went.
+//!
+//! **The frame stream** (`recorder.rs`, `frame_stream.rs`, `game_core::frame_stream`): one row a
+//! frame into `user://device_logs/stream_<unix time>.jsonl`, written by a Rust thread. On by default
+//! on the headset; on the desktop with `-- --frame-stream`; off in the tests unless a suite starts it
+//! (`start_frame_stream()`). `GameRoot` processes first in every frame (the lowest process
+//! priority), so a row's timings bracket the game's tick.
+//!
+//! **The soak** (`game_core::soak`): a flag file `user://soak.json` (`make quest-soak` pushes it;
+//! read and deleted at start, but not in headless runs) or `-- --soak=SECONDS[,SCHEDULE]` plays a schedule (the rig's sway
+//! for now) with the stream on, for that much display time, then writes the stream's end line and
+//! quits.
+
+use std::path::PathBuf;
+use std::time::Instant;
 
 use game_core::display::{refreshes_between, tick_length_us, DisplaySteps};
-use godot::classes::{Engine, INode3D, Node3D, Os};
+use game_core::frame_stream::{Focus, Item, RowTally, SetupValues, SoakSummary, StreamInfo};
+use game_core::soak::{Schedule, SoakClock, SoakRequest};
+use godot::classes::viewport::Msaa;
+use godot::classes::{
+    DisplayServer, Engine, INode3D, Node3D, Os, ProjectSettings, RenderingServer, Time,
+};
 use godot::prelude::*;
 
 use crate::game_world::GameWorld;
 use crate::player_rig::PlayerRig;
+use crate::recorder::{FrameTick, Recorder};
 
 /// The node name of the rig under the root.
 const RIG_NAME: &str = "PlayerRig";
@@ -32,6 +51,23 @@ const WORLD_NAME: &str = "World";
 const DEMO_ARG: &str = "--demo-poses";
 /// Ticks of real time (µs) after which the one-off frame summary is logged.
 const SUMMARY_AFTER_US: u64 = 10_000_000;
+/// The command-line argument (after `--`) that turns the frame stream on off the headset.
+const STREAM_ARG: &str = "--frame-stream";
+/// The command-line argument (after `--`) that starts a soak: `--soak=SECONDS[,SCHEDULE]`.
+const SOAK_ARG: &str = "--soak=";
+/// Where streams go, and the soak's flag file (the app's files folder on the Quest).
+const STREAM_DIR: &str = "user://device_logs";
+const SOAK_FLAG: &str = "user://soak.json";
+
+/// A soak in progress, or finished when its tests keep the app running.
+#[derive(Debug)]
+struct Soak {
+    request: SoakRequest,
+    clock: SoakClock,
+    tally: RowTally,
+    ticks: u64,
+    finished: bool,
+}
 
 #[derive(GodotClass, Debug)]
 #[class(base = Node3D)]
@@ -59,6 +95,14 @@ struct GameRoot {
     /// Frames the XR session held the ticks (no focus).
     unfocused_frames: u64,
     summary_logged: bool,
+    /// The frame stream, while it runs.
+    recorder: Option<Recorder>,
+    /// The display time of the last frame (ns, 0 for none), held frames included: the stream's
+    /// steps.
+    stream_display_ns: i64,
+    soak: Option<Soak>,
+    /// Whether a finished soak quits the app (the tests keep it running).
+    soak_quits: bool,
 }
 
 #[godot_api]
@@ -80,10 +124,16 @@ impl INode3D for GameRoot {
             last_display_ns: 0,
             unfocused_frames: 0,
             summary_logged: false,
+            recorder: None,
+            stream_display_ns: 0,
+            soak: None,
+            soak_quits: true,
         }
     }
 
     fn ready(&mut self) {
+        // First in every frame's processing, so the stream's timings bracket the tick.
+        self.base_mut().set_process_priority(i32::MIN);
         self.rig = self.base().try_get_node_as::<PlayerRig>(RIG_NAME);
         self.world = self.base().try_get_node_as::<GameWorld>(WORLD_NAME);
         let Some(rig) = self.rig.as_mut() else {
@@ -93,16 +143,59 @@ impl INode3D for GameRoot {
         if let Some(world) = self.world.as_mut() {
             world.bind_mut().attach_rig(rig.clone());
         }
+        let args = Os::singleton().get_cmdline_user_args();
         // The smoke run (make smoke) plays the built-in sway rather than an idle flat rig.
-        let demo = GString::from(DEMO_ARG);
-        if Os::singleton().get_cmdline_user_args().contains(&demo) {
+        if args.contains(&GString::from(DEMO_ARG)) {
             rig.bind_mut().script_demo();
             godot_print!("game_godot: {DEMO_ARG}: the rig plays its built-in sway");
+        }
+        let xr = rig.bind().uses_xr();
+        if xr || args.contains(&GString::from(STREAM_ARG)) {
+            self.start_frame_stream(GString::from(STREAM_DIR));
+        }
+        let soak_arg = args
+            .as_slice()
+            .iter()
+            .find_map(|arg| arg.to_string().strip_prefix(SOAK_ARG).map(str::to_owned));
+        if let Some(arg) = soak_arg {
+            match SoakRequest::from_arg(&arg) {
+                Ok(request) => {
+                    self.begin_soak(request);
+                }
+                Err(why) => {
+                    godot_warn!("game_godot: no soak: {why}");
+                }
+            }
+        } else if DisplayServer::singleton().get_name() != "headless" {
+            // Not in the headless runs (make test, smoke): a stray flag file would start a soak
+            // there. The headset never runs headless; the suites call read_soak_flag() themselves.
+            self.read_soak_flag(GString::from(SOAK_FLAG));
         }
     }
 
     fn process(&mut self, _delta: f64) {
-        self.tick();
+        let started = self.recorder.is_some().then(Instant::now);
+        let Some(tick) = self.tick() else {
+            return;
+        };
+        if let (Some(started), Some(recorder)) = (started, self.recorder.as_mut()) {
+            let tick_end = Instant::now();
+            let row = recorder.record(&tick, started, tick_end);
+            if let Some(soak) = self.soak.as_mut().filter(|soak| !soak.finished) {
+                soak.tally.count(&row);
+            }
+        }
+        self.check_setup();
+        if let Some(soak) = self.soak.as_mut().filter(|soak| !soak.finished) {
+            soak.ticks += u64::from(tick.focus != Focus::Held);
+            if soak.clock.advance(tick.period_us, tick.step) {
+                self.end_soak();
+            }
+        }
+    }
+
+    fn exit_tree(&mut self) {
+        self.stop_frame_stream();
     }
 }
 
@@ -160,24 +253,193 @@ impl GameRoot {
     fn uses_xr(&self) -> bool {
         self.base().get_viewport().is_some_and(|v| v.is_using_xr())
     }
+
+    /// Starts the frame stream into a new file in `dir` (a `user://` or absolute path) and returns
+    /// the file's path; the running stream's path when one runs; "" when it cannot start (an error
+    /// is logged).
+    #[func]
+    fn start_frame_stream(&mut self, dir: GString) -> GString {
+        if let Some(recorder) = &self.recorder {
+            return GString::from(&recorder.path().to_string_lossy().into_owned());
+        }
+        let dir = PathBuf::from(
+            ProjectSettings::singleton()
+                .globalize_path(&dir)
+                .to_string(),
+        );
+        let Some(viewport) = self.base().get_viewport().map(|v| v.get_viewport_rid()) else {
+            return GString::new();
+        };
+        match Recorder::start(&dir, stream_info(), viewport, self.setup_values()) {
+            Ok(mut recorder) => {
+                let server = RenderingServer::singleton();
+                recorder.connections.extend([
+                    server
+                        .signals()
+                        .frame_pre_draw()
+                        .connect_other(&*self, Self::on_pre_draw),
+                    server
+                        .signals()
+                        .frame_post_draw()
+                        .connect_other(&*self, Self::on_post_draw),
+                ]);
+                let path = recorder.path().to_string_lossy().into_owned();
+                godot_print!("game_godot: frame stream to {path}");
+                self.recorder = Some(recorder);
+                GString::from(&path)
+            }
+            Err(why) => {
+                godot_error!("game_godot: no frame stream: {why}");
+                GString::new()
+            }
+        }
+    }
+
+    /// Stops the frame stream, waits for its file to be written and returns its path ("" when
+    /// none ran). Blocks until the writer is done: for the end of a run and tests.
+    #[func]
+    fn stop_frame_stream(&mut self) -> GString {
+        let Some(recorder) = self.recorder.take() else {
+            return GString::new();
+        };
+        let path = recorder.path().to_string_lossy().into_owned();
+        if let Some(why) = recorder.stop() {
+            godot_error!("game_godot: frame stream {path}: {why}");
+        }
+        GString::from(&path)
+    }
+
+    /// The running stream's file ("" when none runs).
+    #[func]
+    fn frame_stream_path(&self) -> GString {
+        self.recorder
+            .as_ref()
+            .map_or_else(GString::new, |recorder| {
+                GString::from(&recorder.path().to_string_lossy().into_owned())
+            })
+    }
+
+    /// The running stream's counts: {rows, dropped, cost_mean_ns, cost_max_ns} (the main thread's
+    /// cost of a row: building it and queueing it). Empty when none runs.
+    #[func]
+    fn frame_stream_stats(&self) -> VarDictionary {
+        let Some(recorder) = &self.recorder else {
+            return VarDictionary::new();
+        };
+        let stats = recorder.stats();
+        let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+        vdict! {
+            "rows" => count(stats.rows),
+            "dropped" => count(stats.dropped),
+            "cost_mean_ns" => count(stats.cost_mean_ns),
+            "cost_max_ns" => count(stats.cost_max_ns),
+        }
+    }
+
+    /// Starts a soak of `seconds` playing `schedule` ("" for the default), with the stream on
+    /// (started into user://device_logs when none runs). Returns whether it started.
+    #[func]
+    fn start_soak(&mut self, seconds: i64, schedule: GString) -> bool {
+        let arg = if schedule.is_empty() {
+            seconds.to_string()
+        } else {
+            format!("{seconds},{schedule}")
+        };
+        match SoakRequest::from_arg(&arg) {
+            Ok(request) => self.begin_soak(request),
+            Err(why) => {
+                godot_warn!("game_godot: no soak: {why}");
+                false
+            }
+        }
+    }
+
+    /// Reads the soak flag file at `path` if there is one, deletes it (so the next launch plays
+    /// normally) and starts the soak it asks for. Returns whether a soak started.
+    #[func]
+    fn read_soak_flag(&mut self, path: GString) -> bool {
+        let path = PathBuf::from(
+            ProjectSettings::singleton()
+                .globalize_path(&path)
+                .to_string(),
+        );
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return false;
+        };
+        if let Err(why) = std::fs::remove_file(&path) {
+            godot_warn!(
+                "game_godot: cannot delete the soak flag {}: {why}",
+                path.display()
+            );
+        }
+        match SoakRequest::from_flag(&text) {
+            Ok(request) => self.begin_soak(request),
+            Err(why) => {
+                godot_warn!("game_godot: no soak: {why}");
+                false
+            }
+        }
+    }
+
+    /// Whether a soak runs now, and whether one has finished (the app quits then, unless
+    /// `set_soak_quits(false)`).
+    #[func]
+    fn soak_running(&self) -> bool {
+        self.soak.as_ref().is_some_and(|soak| !soak.finished)
+    }
+
+    #[func]
+    fn soak_finished(&self) -> bool {
+        self.soak.as_ref().is_some_and(|soak| soak.finished)
+    }
+
+    /// Whether a finished soak quits the app (true by default; tests turn it off).
+    #[func]
+    fn set_soak_quits(&mut self, quits: bool) {
+        self.soak_quits = quits;
+    }
+
+    fn on_pre_draw(&mut self) {
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.on_pre_draw();
+        }
+    }
+
+    fn on_post_draw(&mut self) {
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.on_post_draw();
+        }
+    }
 }
 
 impl GameRoot {
     /// One tick: the rig samples the input and the world steps with it. Runs once per frame, unless the XR session has no
-    /// focus.
-    fn tick(&mut self) {
-        let Some(rig) = self.rig.as_mut() else {
-            return;
-        };
+    /// focus. Returns what the frame did, for the stream and the soak (`None` without a rig).
+    fn tick(&mut self) -> Option<FrameTick> {
+        let rig = self.rig.as_mut()?;
         let mut rig = rig.bind_mut();
-        if rig.holds_ticks() {
-            drop(rig);
-            self.hold();
-            return;
-        }
         let period_us = rig.period_us();
         let period_ns = i64::from(period_us) * 1_000;
         let display_ns = rig.display_time_ns();
+        // The stream's step, from frame to frame whether or not they ticked.
+        let step = refreshes_between(self.stream_display_ns, display_ns, period_ns);
+        if display_ns > 0 {
+            self.stream_display_ns = display_ns;
+        }
+        let frame = Engine::singleton().get_process_frames();
+        let focus = rig.stream_focus();
+        if rig.holds_ticks() {
+            drop(rig);
+            self.hold();
+            return Some(FrameTick {
+                frame,
+                period_us,
+                tick_us: 0,
+                focus,
+                display_ns,
+                step,
+            });
+        }
         let tick_us = tick_length_us(
             period_us,
             refreshes_between(self.last_display_ns, display_ns, period_ns),
@@ -188,7 +450,6 @@ impl GameRoot {
             world.bind_mut().tick(&snapshot, tick_us);
         }
         self.last_display_ns = display_ns;
-        let frame = Engine::singleton().get_process_frames();
         if self.ticks == 0 {
             self.first_frame = frame;
         }
@@ -199,6 +460,154 @@ impl GameRoot {
         if !self.summary_logged && self.ticked_us >= SUMMARY_AFTER_US {
             self.summary_logged = true;
             self.log_summary();
+        }
+        Some(FrameTick {
+            frame,
+            period_us,
+            tick_us,
+            focus,
+            display_ns,
+            step,
+        })
+    }
+
+    /// Starts a soak: the stream on, the rig on the schedule, the stream's soak line. Returns
+    /// whether it started (not without a rig or a stream, nor while one runs).
+    fn begin_soak(&mut self, request: SoakRequest) -> bool {
+        if self.soak_running() {
+            godot_warn!("game_godot: a soak runs already");
+            return false;
+        }
+        if self
+            .start_frame_stream(GString::from(STREAM_DIR))
+            .is_empty()
+        {
+            return false;
+        }
+        let Some(rig) = self.rig.as_mut() else {
+            return false;
+        };
+        match request.schedule {
+            Schedule::Demo => rig.bind_mut().script_demo(),
+        }
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.push(Item::SoakStart {
+                schedule: request.schedule,
+                seconds: request.seconds,
+            });
+        }
+        godot_print!(
+            "game_godot: soak: {} for {} s",
+            request.schedule.name(),
+            request.seconds
+        );
+        self.soak = Some(Soak {
+            request,
+            clock: SoakClock::new(request.seconds),
+            tally: RowTally::default(),
+            ticks: 0,
+            finished: false,
+        });
+        true
+    }
+
+    /// The soak's time is up: its end line, then (unless the tests keep the app running) the
+    /// stream stopped and written, and the app quit.
+    fn end_soak(&mut self) {
+        let Some(soak) = self.soak.as_mut() else {
+            return;
+        };
+        soak.finished = true;
+        let stats = self
+            .recorder
+            .as_ref()
+            .map(Recorder::stats)
+            .unwrap_or_default();
+        let t = soak.tally;
+        let summary = SoakSummary {
+            frames: t.frames,
+            ticks: soak.ticks,
+            on_time: t.on_time,
+            late: t.late,
+            stalled: t.stalled,
+            held: t.held,
+            untimed: t.untimed,
+            missed_refreshes: t.missed_refreshes,
+            elapsed_us: soak.clock.elapsed_us,
+            dropped_rows: stats.dropped,
+            cost_mean_ns: stats.cost_mean_ns,
+            cost_max_ns: stats.cost_max_ns,
+        };
+        godot_print!(
+            "game_godot: soak over: {} ({} s): {} frames, {} on time, {} late ({} refreshes missed), {} stalled, {} held, {} untimed; stream cost {} ns a frame on average, {} ns at most, {} rows dropped",
+            soak.request.schedule.name(),
+            soak.request.seconds,
+            t.frames,
+            t.on_time,
+            t.late,
+            t.missed_refreshes,
+            t.stalled,
+            t.held,
+            t.untimed,
+            stats.cost_mean_ns,
+            stats.cost_max_ns,
+            stats.dropped
+        );
+        if let Some(recorder) = self.recorder.as_mut() {
+            recorder.push(Item::SoakEnd(summary));
+        }
+        if self.soak_quits {
+            self.stop_frame_stream();
+            self.base().get_tree().quit();
+        }
+    }
+
+    /// Writes a new setup line when the display's refresh rate changed.
+    fn check_setup(&mut self) {
+        if self.recorder.is_none() {
+            return;
+        }
+        let Some(rate) = self.rig.as_ref().map(|rig| rig.bind().refresh_rate()) else {
+            return;
+        };
+        let changed = self
+            .recorder
+            .as_ref()
+            .is_some_and(|recorder| recorder.setup().refresh_hz.to_bits() != rate.to_bits());
+        if changed {
+            let setup = self.setup_values();
+            if let Some(recorder) = self.recorder.as_mut() {
+                recorder.push_setup(setup);
+            }
+        }
+    }
+
+    /// The display's settings now, for the stream's setup line.
+    fn setup_values(&self) -> SetupValues {
+        let (xr, refresh_hz) = self.rig.as_ref().map_or((false, 0.0), |rig| {
+            let rig = rig.bind();
+            (rig.uses_xr(), rig.refresh_rate())
+        });
+        let viewport = self.base().get_viewport();
+        let msaa = match viewport.as_ref().map(|v| v.get_msaa_3d()) {
+            Some(Msaa::MSAA_2X) => 2,
+            Some(Msaa::MSAA_4X) => 4,
+            Some(Msaa::MSAA_8X) => 8,
+            _ => 0,
+        };
+        let openxr = crate::xr::openxr().filter(|_| xr);
+        let render_scale = match &openxr {
+            #[allow(clippy::cast_possible_truncation)] // A scale near 1.
+            Some(interface) => interface.get_render_target_size_multiplier() as f32,
+            None => viewport.as_ref().map_or(1.0, |v| v.get_scaling_3d_scale()),
+        };
+        SetupValues {
+            xr,
+            refresh_hz,
+            msaa,
+            render_scale,
+            foveation: openxr.as_ref().map_or(0, |i| i.get_foveation_level()),
+            foveation_dynamic: openxr.as_ref().is_some_and(|i| i.get_foveation_dynamic()),
         }
     }
 
@@ -259,5 +668,36 @@ impl GameRoot {
             s.stalled,
             s.untimed,
         );
+    }
+}
+
+/// What the stream says about this build and device (once per stream).
+fn stream_info() -> StreamInfo {
+    let os = Os::singleton();
+    let server = RenderingServer::singleton();
+    let engine = Engine::singleton()
+        .get_version_info()
+        .get("string")
+        .map_or_else(String::new, |v| v.to_string());
+    #[allow(clippy::cast_possible_truncation)] // Seconds since 1970.
+    let launch_unix = Time::singleton().get_unix_time_from_system() as i64;
+    StreamInfo {
+        build: format!(
+            "game_godot {} {}",
+            env!("CARGO_PKG_VERSION"),
+            if os.is_debug_build() {
+                "debug"
+            } else {
+                "release"
+            }
+        ),
+        engine,
+        renderer: format!(
+            "{} ({})",
+            server.get_current_rendering_method(),
+            server.get_current_rendering_driver_name()
+        ),
+        device: format!("{} ({})", os.get_model_name(), os.get_name()),
+        launch_unix,
     }
 }
