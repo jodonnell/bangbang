@@ -30,6 +30,7 @@ Prefer Rust, within reason. Rust is the default home for the game, and GDScript 
 - `make native-lib`: builds the extension into `native/bin/` (gitignored) and writes `game.gdextension`.
 - Every headless Godot run goes through `tools/run_godot.sh NAME ...`. It writes `build/logs/NAME.{log,out}` and fails on any `ERROR:`, `SCRIPT ERROR:`, parse error or leak at exit.
 - Toolchain: Rust 1.99.1 through rustup (`native/rust-toolchain.toml`; on the Mac, `RUSTUP_BIN` defaults to Homebrew's rustup), Godot 4.7.2 at `godot` on the PATH (`GODOT=` overrides it), and gdtoolkit 4.5.0 (`pip install gdtoolkit==4.5.0`).
+- A new worktree: run `make native-lib` there before any other Cargo command. It first clones the main checkout's `build/cargo` (`tools/seed_cargo.sh`): godot-rust takes 4 minutes to compile from scratch. Keep the main checkout built.
 - Keep `reloadable = false` in the `.gdextension` file (written by `tools/native_godot.sh`): with `true`, headless `--import` crashes with signal 11 on Godot 4.7.2.
 
 ## Tests

@@ -41,6 +41,13 @@ native-lib:
 		[ -e "$$file" ] || { GODOT="$(GODOT)" tools/run_godot.sh native-import --import; break; }; \
 	done
 
+## Self-test for the copy of the main checkout's Cargo output a new worktree starts from
+## (tools/seed_cargo.sh, run by native-lib).
+.PHONY: check-seed-cargo
+check-seed-cargo:
+	@tools/check_seed_cargo.sh
+validate: check-seed-cargo
+
 native-test:
 	$(NATIVE_CARGO) test --locked --quiet -p game_core -p game_xr_layer -p game_godot
 

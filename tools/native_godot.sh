@@ -63,10 +63,12 @@ case "$version" in
 	;;
 esac
 
-(cd "$workspace" && cargo build --release --locked -p $lib)
 # CARGO_TARGET_DIR (if set) overrides native/.cargo/config.toml's build/cargo, so a second
 # checkout of the work (an agent, say) can build without waiting on the lock of a game build.
 target=${CARGO_TARGET_DIR:-$here/build/cargo}
+# A new worktree starts from the main checkout's build of the dependencies.
+[ -n "${CARGO_TARGET_DIR:-}" ] || "$here/tools/seed_cargo.sh" "$target"
+(cd "$workspace" && cargo build --release --locked -p $lib)
 if [ -n "$android" ]; then
 	linker=$ndk/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android29-clang
 	[ -x "$linker" ] || {
