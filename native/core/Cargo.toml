@@ -1,0 +1,9 @@
+[package]
+name = "game_core"
+version = "0.1.0"
+edition = "2021"
+description = "The game's rules and state. No Godot types."
+publish = false
+
+[lints]
+workspace = true

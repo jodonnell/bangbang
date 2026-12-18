@@ -1,0 +1,5 @@
+# One pinned toolchain with the tools make native-lint runs.
+[toolchain]
+channel = "1.99.1"
+profile = "minimal"
+components = ["rustfmt", "clippy"]

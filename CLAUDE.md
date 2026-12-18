@@ -1,0 +1,49 @@
+# godot-template
+
+A 2D Godot game with its rules in Rust. Targets: macOS and Windows desktop.
+
+## Rust first
+
+Prefer Rust, within reason. Rust is the default home for the game, and GDScript is for the places where it's clearly the better fit.
+
+- Game logic, state and rules go in Rust: the simulation, the world, saving.
+- Keep `native/core` free of Godot types, so the rules stay unit-testable and portable. Godot-facing code lives in `native/godot`.
+- Node behavior with real logic goes in Rust too, as godot-rust classes (`#[derive(GodotClass)]` with `INode2D`, `IControl` and so on).
+- GDScript is fine where Rust would be awkward and buy little: thin scene glue, UI wiring, editor-tweakable presentation (animation, tweens, effects), quick experiments, the test harness (`tests/`), and tools that run inside Godot.
+- Use judgment. If logic starts growing in a GDScript file, move it into Rust.
+
+## Layout
+
+- `native/core` (`game_core`): the game's rules and state in plain Rust, with no Godot types. Game rules live here and get unit tests here.
+- `native/godot` (`game_godot`): the GDExtension (godot-rust 0.5.5, Godot 4.7 API). It holds the Godot-facing Rust: wrappers over the core and the node classes. Classes: `GameRoot`, the main scene's node. Don't reuse a Godot class name, editor classes included (`GameView` is one): the extension then fails to register in the editor and on `--import`.
+- `scripts/`: for what little GDScript the game needs (see *Rust first*); create it when there is some. `main.tscn` is the main scene.
+- `tests/`: headless GDScript suites that exercise the extension from Godot.
+- `tools/`: build, Godot wrapper and warning gate scripts.
+- `docs/backlog.md`: the backlog of ideas, planned work and open design questions. The project name lives in `project.godot`, `export_presets.cfg` and the titles of `README.md` and this file; `make rename NAME=...` changes them all. Crate and library names stay `game_core` and `game_godot`.
+
+## Commands
+
+- `make validate`: the gate for every change. It runs `native-lint` (rustfmt and clippy, with `clippy::all` denied), `native-test` (cargo tests), `check-format` (gdformat at line length 120), `lint` (gdlint, rules in `.gdlintrc`), `check-warnings` (compiles every script; `project.godot`'s `[debug]` block raises GDScript warnings to errors, so code must be fully typed), `test` (the headless suites) and `smoke` (the main scene, 120 headless frames).
+- `make run`: builds the extension, then runs the game.
+- `make format` and `make native-format`: fix formatting.
+- `make native-lib`: builds the extension into `native/bin/` (gitignored) and writes `game.gdextension`.
+- Every headless Godot run goes through `tools/run_godot.sh NAME ...`. It writes `build/logs/NAME.{log,out}` and fails on any `ERROR:`, `SCRIPT ERROR:`, parse error or leak at exit.
+- Toolchain: Rust 1.99.1 through rustup (`native/rust-toolchain.toml`; on the Mac, `RUSTUP_BIN` defaults to Homebrew's rustup), Godot 4.7.2 at `godot` on the PATH (`GODOT=` overrides it), and gdtoolkit 4.5.0 (`pip install gdtoolkit==4.5.0`).
+- Keep `reloadable = false` in the `.gdextension` file (written by `tools/native_godot.sh`): with `true`, headless `--import` crashes with signal 11 on Godot 4.7.2.
+
+## Tests
+
+- Every behavioral change needs a test. Pure rules get a Rust unit test in `native/core`. Anything that crosses the bridge or touches scenes gets a GDScript suite.
+- A suite is a file in `tests/suites/` that `extends TestSuite` (`tests/test_suite.gd`) and implements `run()`. Register it in `SUITES` in `tests/run_tests.gd`. Assert with `_check(cond, message)` and `_check_near(actual, expected, tolerance, message)`.
+- Tests stay headless and deterministic: no display, input, randomness or wall-clock time. Keep the simulation deterministic too: integer state, one step per physics tick.
+
+## Platforms
+
+- macOS: built here (`make native-lib`).
+- Windows, from the Mac: `make windows` cross-compiles the extension and exports a zip (setup in `README.md`).
+- Windows, on Windows: run `make native-lib` from Git Bash on a Windows machine with rustup. `tools/native_godot.sh` installs `game_godot.windows.x86_64.dll`, and the `.gdextension` file already lists it.
+- Exports need Godot 4.7.2's export templates.
+
+## Browser
+
+godot-rust can target the web (`experimental-wasm` feature), but it needs nightly Rust, Emscripten, `-Zbuild-std` and Godot's web export templates. Threaded web builds also need cross-origin isolation headers. None of this is set up. Keeping the game rules in `game_core`, with no Godot types and no threads, keeps that door open.

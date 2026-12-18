@@ -1,0 +1,30 @@
+# Rust workspace: the deterministic simulation (core, crate `game_core`, no Godot) and its
+# GDExtension wrapper (godot, crate `game_godot`).
+[workspace]
+members = ["core", "godot"]
+resolver = "2"
+
+[workspace.lints.rust]
+# The only unsafe code is godot-rust's entry point (godot/src/lib.rs), allowed where it is.
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_possible_wrap = "warn"
+cast_precision_loss = "warn"
+cast_lossless = "warn"
+
+# The everyday build (make run, make native-lib): optimized, but without full LTO, which made
+# every rebuild of the godot crate take a minute.
+[profile.release]
+lto = false
+
+# For shipping: full LTO and one codegen unit (cargo build --profile dist).
+[profile.dist]
+inherits = "release"
+lto = true
+codegen-units = 1

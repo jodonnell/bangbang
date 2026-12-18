@@ -1,0 +1,9 @@
+# Cargo output goes under build/, which carries a .gdignore so Godot never scans it.
+[build]
+target-dir = "../build/cargo"
+
+# Windows from the Mac (make windows): MinGW-w64 links the DLL, and the C runtime is linked in
+# statically so the DLL needs no MinGW DLLs (libwinpthread, libgcc) on the player's machine.
+[target.x86_64-pc-windows-gnu]
+linker = "x86_64-w64-mingw32-gcc"
+rustflags = ["-C", "target-feature=+crt-static"]

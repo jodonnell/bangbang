@@ -1,0 +1,6 @@
+.godot/
+.DS_Store
+/build/*
+!/build/.gdignore
+# The GDExtension build (make native-lib): libraries and the .gdextension it writes.
+/native/bin/

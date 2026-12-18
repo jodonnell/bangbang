@@ -1,0 +1,11 @@
+disable:
+- class-definitions-order
+- comparison-with-itself
+- duplicated-load
+- function-argument-name
+- function-arguments-number
+- function-variable-name
+- max-file-lines
+- max-line-length
+- max-public-methods
+- max-returns
