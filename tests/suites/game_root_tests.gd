@@ -12,5 +12,9 @@ func run() -> void:
 	game.step(1, 0)
 	_check(game.player_position().x > start.x, "a step right moves the player right")
 	_check(game.player_position().y == start.y, "a step right keeps the height")
+	# OpenXR is on for Android only (project.godot [xr]), so here the scene stays on the window.
+	var openxr := XRServer.find_interface("OpenXR")
+	_check(openxr == null or not openxr.is_initialized(), "OpenXR does not start off Android")
+	_check(not game.uses_xr(), "the viewport stays off the headset without OpenXR")
 	root.remove_child(game)
 	game.free()

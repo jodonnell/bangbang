@@ -1,0 +1,12 @@
+[package]
+name = "game_xr_layer"
+version = "0.1.0"
+edition = "2021"
+description = "An implicit OpenXR API layer, shipped in the Quest APK, that drops the mutable-format usage bit from the swapchains Godot's OpenGL renderer creates, so the Quest's GPU keeps its framebuffer compression. Ported from pfp (Neon Rally)."
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints]
+workspace = true

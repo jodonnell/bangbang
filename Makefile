@@ -4,10 +4,13 @@ GDLINT ?= gdlint
 GDFORMAT_ARGS = --line-length 120
 RUSTUP_BIN ?= /opt/homebrew/opt/rustup/bin
 NATIVE_CARGO = cd native && export PATH="$(RUSTUP_BIN):$$PATH" && cargo
-GD_FILES = $$(find . -name '*.gd' -not -path './build/*' -not -path './.godot/*')
+## Our scripts only: not Godot's Gradle template (android/) or downloaded addons (addons/).
+GD_FILES = $$(find . -name '*.gd' -not -path './build/*' -not -path './.godot/*' -not -path './android/*' -not -path './addons/*')
 
 .PHONY: run native-lib native-test native-lint native-format format check-format lint \
-	import check-warnings test smoke screenshots validate windows rename
+	import check-warnings test smoke screenshots validate windows rename \
+	android-template openxr-vendors quest-apk quest-install quest-log check-headset-lock \
+	check-quest-export
 
 ## Names a project made from the template: make rename NAME=my-game
 rename:
@@ -23,15 +26,17 @@ windows: native-lib
 
 ## Builds the Rust GDExtension into native/bin/ and imports the project once. The extension is listed
 ## before that import: Godot 4.7.2 crashes (signal 11) at the end of an import that discovers it.
+## ANDROID=1 also builds it and the OpenXR layer (native/xr_layer) for the Quest (Android arm64).
+ANDROID ?=
 native-lib:
-	@RUSTUP_BIN="$(RUSTUP_BIN)" tools/native_godot.sh
+	@RUSTUP_BIN="$(RUSTUP_BIN)" tools/native_godot.sh $(if $(filter 1,$(ANDROID)),--android)
 	@grep -qs "res://native/bin/game.gdextension" .godot/extension_list.cfg || { \
 		mkdir -p .godot \
 		&& echo "res://native/bin/game.gdextension" >> .godot/extension_list.cfg \
 		&& GODOT="$(GODOT)" tools/run_godot.sh native-import --import; }
 
 native-test:
-	$(NATIVE_CARGO) test --locked --quiet -p game_core
+	$(NATIVE_CARGO) test --locked --quiet -p game_core -p game_xr_layer
 
 native-lint:
 	$(NATIVE_CARGO) fmt --all --check \
@@ -71,5 +76,95 @@ screenshots: native-lib
 	$(GODOT) --path . --script res://tools/screenshot.gd
 
 ## The gate for every change.
-validate: native-lint native-test check-format lint check-warnings test smoke
+validate: native-lint native-test check-format lint check-warnings test smoke check-headset-lock \
+	check-quest-export
 	@echo "validate: all checks passed"
+
+## The Quest build (README *Quest build*; not part of validate, needs the Android SDK and NDK).
+ADB ?= $(HOME)/Library/Android/sdk/platform-tools/adb
+GODOT_TEMPLATES ?= $(HOME)/Library/Application Support/Godot/export_templates/4.7.2.stable
+## JDK 17 for Godot's Gradle build: keg-only in Homebrew, so off the PATH; passed as JAVA_HOME.
+QUEST_JDK ?= /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
+QUEST_PRESET := Quest
+QUEST_PACKAGE := com.bangbang.superhot
+QUEST_APK := build/quest/game-quest-debug.apk
+## Every adb command here but quest-log's runs under the headset lock that pfp's checkouts take too
+## (tools/with_headset_lock.sh; HEADSET_LOCK_DIR moves it). Godot's editor polls adb on its own
+## (README *Quest build*).
+HEADSET_LOCK := tools/with_headset_lock.sh
+
+## The OpenXR vendors plugin (the Meta loader and export plugin), pinned and checksummed as in pfp,
+## unpacked into addons/ (gitignored). Desktop runs load it too (its macOS library), harmlessly.
+OPENXR_VENDORS_VERSION := 5.1.0-stable
+OPENXR_VENDORS_SHA256 := 6a838dbdf4115549e4511ebee0da9a5dcc8f9f6258d4cc2f2ee57a907a3e2911
+OPENXR_VENDORS_ZIP := build/godotopenxrvendorsaddon-$(OPENXR_VENDORS_VERSION).zip
+OPENXR_VENDORS_DIR := addons/godotopenxrvendors
+
+## Unpacks Godot's Gradle build template into android/build (gitignored).
+android-template:
+	rm -rf android
+	mkdir -p android/build
+	unzip -q "$(GODOT_TEMPLATES)/android_source.zip" -d android/build
+	printf "%s" "$$(cat "$(GODOT_TEMPLATES)/version.txt")" > android/.build_version
+	touch android/build/.gdignore
+
+openxr-vendors: native-lib
+	mkdir -p build addons
+	@# A download is kept only once its checksum passes, so an interrupted one is retried.
+	test -f $(OPENXR_VENDORS_ZIP) || { curl -fsSL -o $(OPENXR_VENDORS_ZIP).part https://github.com/GodotVR/godot_openxr_vendors/releases/download/$(OPENXR_VENDORS_VERSION)/godotopenxrvendorsaddon.zip && \
+		echo "$(OPENXR_VENDORS_SHA256)  $(OPENXR_VENDORS_ZIP).part" | shasum -a 256 -c - && mv $(OPENXR_VENDORS_ZIP).part $(OPENXR_VENDORS_ZIP); }
+	echo "$(OPENXR_VENDORS_SHA256)  $(OPENXR_VENDORS_ZIP)" | shasum -a 256 -c -
+	rm -rf $(OPENXR_VENDORS_DIR) build/openxr-vendors
+	unzip -q $(OPENXR_VENDORS_ZIP) "asset/addons/godotopenxrvendors/*" -d build/openxr-vendors
+	mv build/openxr-vendors/asset/addons/godotopenxrvendors $(OPENXR_VENDORS_DIR)
+	rm -rf build/openxr-vendors
+	@# Listed before the import, as native-lib does: Godot 4.7.2 crashes at the end of an import
+	@# that discovers an extension.
+	@grep -qs "res://$(OPENXR_VENDORS_DIR)/plugin.gdextension" .godot/extension_list.cfg \
+		|| echo "res://$(OPENXR_VENDORS_DIR)/plugin.gdextension" >> .godot/extension_list.cfg
+	@# Under the headset lock, as quest-apk's export: the editor's Android plugin runs adb.
+	$(HEADSET_LOCK) env GODOT="$(GODOT)" tools/run_godot.sh vendors-import --import
+	printf "%s" "$(OPENXR_VENDORS_VERSION)" > $(OPENXR_VENDORS_DIR)/.version
+
+## The Quest debug APK ($(QUEST_APK)): the extension and the OpenXR layer for Android, the Gradle
+## template and the vendors plugin when missing, then the export, which tools/quest_export.sh checks.
+## JAVA_HOME reaches Gradle; the Android SDK path and the debug keystore come from Godot's editor
+## settings.
+quest-apk:
+	@test -s "$(GODOT_TEMPLATES)/version.txt" || { echo "quest-apk: no Godot export templates in $(GODOT_TEMPLATES) (version.txt missing; README *Quest build*)"; exit 1; }
+	$(MAKE) --no-print-directory native-lib ANDROID=1 GODOT="$(GODOT)"
+	@test "$$(cat android/.build_version 2>/dev/null)" = "$$(cat "$(GODOT_TEMPLATES)/version.txt")" \
+		|| $(MAKE) --no-print-directory android-template GODOT_TEMPLATES="$(GODOT_TEMPLATES)"
+	@test "$$(cat $(OPENXR_VENDORS_DIR)/.version 2>/dev/null)" = "$(OPENXR_VENDORS_VERSION)" \
+		|| $(MAKE) --no-print-directory openxr-vendors GODOT="$(GODOT)"
+	@# Under the headset lock: Godot's Android export plugin runs adb itself (it polls for devices;
+	@# project.godot's [editor_overrides] keeps it from running adb kill-server at exit).
+	$(HEADSET_LOCK) env JAVA_HOME="$(QUEST_JDK)" GODOT="$(GODOT)" tools/quest_export.sh "$(QUEST_PRESET)" $(QUEST_APK) build/logs/quest-export.log
+
+## Builds, installs and launches the APK on the headset (USB), under the headset lock, then waits up
+## to 15 s for the app's process. An unworn headset can hold the launch (a Guardian dialog), which is
+## reported, not failed: the install stands.
+quest-install: quest-apk
+	$(HEADSET_LOCK) sh -c '$(ADB) install -r $(QUEST_APK) && \
+		$(ADB) shell am start -n $(QUEST_PACKAGE)/com.godot.game.GodotAppLauncher && \
+		for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do sleep 1; \
+			pid=$$($(ADB) shell pidof -s $(QUEST_PACKAGE) | tr -d "\r"); \
+			[ -n "$$pid" ] && { echo "quest-install: $(QUEST_PACKAGE) is running, pid $$pid"; exit 0; }; done; \
+		echo "quest-install: installed, but not running after 15 s: the headset may be holding the launch (a Guardian dialog while it is not worn)"'
+
+## The running app's log (its process: Godot, the OpenXR layer, the runtime's VrApi line) for as long
+## as it runs; with the app not running, the godot and game_xr_layer tags. A read-only stream, so it
+## does not take the headset lock (as pfp's quest-log).
+quest-log:
+	@pid=$$($(ADB) shell pidof -s $(QUEST_PACKAGE) | tr -d '\r'); \
+	if [ -n "$$pid" ]; then echo "quest-log: $(QUEST_PACKAGE) is pid $$pid"; $(ADB) logcat --pid="$$pid"; \
+	else echo "quest-log: $(QUEST_PACKAGE) is not running; showing the godot and game_xr_layer tags"; \
+		$(ADB) logcat -s godot:V game_xr_layer:V; fi
+
+## Self-test for the headset lock (tools/check_headset_lock.sh), on a temporary lock; no headset.
+check-headset-lock:
+	@tools/check_headset_lock.sh
+
+## Self-test for tools/quest_export.sh's APK checks, with a stub Godot; no Godot, Gradle or headset.
+check-quest-export:
+	@tools/check_quest_export.sh

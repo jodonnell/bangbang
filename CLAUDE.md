@@ -42,6 +42,7 @@ Prefer Rust, within reason. Rust is the default home for the game, and GDScript 
 - macOS: built here (`make native-lib`).
 - Windows, from the Mac: `make windows` cross-compiles the extension and exports a zip (setup in `README.md`).
 - Windows, on Windows: run `make native-lib` from Git Bash on a Windows machine with rustup. `tools/native_godot.sh` installs `game_godot.windows.x86_64.dll`, and the `.gdextension` file already lists it.
+- Meta Quest 3 (standalone, Android arm64), from the Mac: `make quest-apk`, `make quest-install` and `make quest-log` (README *Quest build*). `make native-lib ANDROID=1` cross-builds the extension and the OpenXR layer (`native/xr_layer`, crate `game_xr_layer`). The Makefile's adb commands run under `tools/with_headset_lock.sh`, the lock pfp shares, except `make quest-log` (a read-only stream). Run any adb command of your own through it too, and never take or remove a lock another process holds. Godot's editor (`--import`, exports) polls adb for devices on its own, read-only and outside the lock; `project.godot`'s `[editor_overrides]` stops it from running `adb kill-server` at exit.
 - Exports need Godot 4.7.2's export templates.
 
 ## Browser

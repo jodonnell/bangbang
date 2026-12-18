@@ -1,11 +1,13 @@
 # Rust workspace: the deterministic simulation (core, crate `game_core`, no Godot) and its
-# GDExtension wrapper (godot, crate `game_godot`).
+# GDExtension wrapper (godot, crate `game_godot`), plus the Quest's OpenXR API layer (xr_layer,
+# crate `game_xr_layer`).
 [workspace]
-members = ["core", "godot"]
+members = ["core", "godot", "xr_layer"]
 resolver = "2"
 
 [workspace.lints.rust]
-# The only unsafe code is godot-rust's entry point (godot/src/lib.rs), allowed where it is.
+# Unsafe code is allowed only where it must be: godot-rust's entry point (godot/src/lib.rs) and
+# the OpenXR layer, a C interface throughout (xr_layer/src/lib.rs, crate-wide).
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"

@@ -24,6 +24,13 @@ impl INode2D for GameRoot {
         }
     }
 
+    fn ready(&mut self) {
+        // The Quest build: the headset shows the scene. M0b replaces this with the player rig.
+        if let Some(mut viewport) = self.base().get_viewport() {
+            crate::xr::start(&mut viewport);
+        }
+    }
+
     fn physics_process(&mut self, _delta: f64) {
         if self.keyboard {
             // Physical keys: WASD by position, on any keyboard layout.
@@ -64,6 +71,12 @@ impl GameRoot {
     #[func]
     fn set_keyboard(&mut self, on: bool) {
         self.keyboard = on;
+    }
+
+    /// Whether the node's viewport renders to the headset (OpenXR started).
+    #[func]
+    fn uses_xr(&self) -> bool {
+        self.base().get_viewport().is_some_and(|v| v.is_using_xr())
     }
 
     /// The player's centre.

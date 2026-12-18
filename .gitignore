@@ -4,3 +4,7 @@
 !/build/.gdignore
 # The GDExtension build (make native-lib): libraries and the .gdextension it writes.
 /native/bin/
+# The Quest build: Godot's Gradle template (make android-template) and the OpenXR vendors plugin
+# (make openxr-vendors), both unpacked from pinned downloads. APKs and logs go to build/.
+/android/
+/addons/godotopenxrvendors/
