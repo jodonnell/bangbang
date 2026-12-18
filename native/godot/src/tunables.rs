@@ -150,6 +150,9 @@ tunables! {
         props_reach_mm: i64 = (props.reach_mm);
         props_fist_radius_mm: i64 = (props.fist_radius_mm);
         props_throw_window_us: i64 = (props.throw_window_us);
+        props_throw_lookback_us: i64 = (props.throw_lookback_us);
+        props_throw_boost_permille: i64 = (props.throw_boost_permille);
+        props_bat_grip_mm: Vector3i = (props.bat_grip);
         props_punch_window_us: i64 = (props.punch_window_us);
         props_throw_min_speed_mm_s: i64 = (props.throw_min_speed_mm_s);
         props_throw_max_speed_mm_s: i64 = (props.throw_max_speed_mm_s);

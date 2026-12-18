@@ -907,7 +907,8 @@ impl World {
         }
     }
 
-    /// Puts `prop` in `hand`: a gun at its grip, anything else where it is relative to the hand.
+    /// Puts `prop` in `hand`: a gun at its grip, a bat by its handle, anything else by its centre,
+    /// wherever along it the hand took it.
     fn hold(&mut self, hand: Hand, prop: usize) {
         let hs = &mut self.hands[hand.index()];
         hs.held = Some(prop);
@@ -915,7 +916,8 @@ impl World {
         let p = &mut self.props[prop];
         let grip = match p.kind.gun() {
             Some(g) => self.tunables.guns.stats(g).grip,
-            None => frame.to_local(p.pos),
+            None if p.kind.is_melee() => self.tunables.props.bat_grip,
+            None => Vec3::ZERO,
         };
         p.state = PropState::Held { hand, grip };
         p.pos = frame.to_world(grip);
@@ -923,17 +925,25 @@ impl World {
         p.spin_mdeg_s = 0;
     }
 
-    /// Lets go of `prop`: a throw at the hand's averaged velocity if it is fast enough, otherwise
-    /// a drop. Returns whether it was a throw.
+    /// Lets go of `prop`: a throw if the hand was fast enough just before, at its peak velocity
+    /// (averaged over a window) with a boost; otherwise a drop at the velocity it has now. Returns
+    /// whether it was a throw.
     fn release(&mut self, hand: Hand, prop: usize, events: &mut Vec<Event>) -> bool {
         let t = &self.tunables.props;
         let hs = &mut self.hands[hand.index()];
         hs.held = None;
-        let mut velocity = hs.tracker.velocity(t.throw_window_us);
+        let peak = hs
+            .tracker
+            .peak_velocity(t.throw_window_us, t.throw_lookback_us);
+        let thrown = peak.length() >= t.throw_min_speed_mm_s;
+        let mut velocity = if thrown {
+            peak.scale(t.throw_boost_permille.into(), 1_000)
+        } else {
+            hs.tracker.velocity(t.throw_window_us)
+        };
         if velocity.length() > t.throw_max_speed_mm_s {
             velocity = velocity.with_length(t.throw_max_speed_mm_s);
         }
-        let thrown = velocity.length() >= t.throw_min_speed_mm_s;
         let frame = hs.frame;
         let radius = t.shape(self.props[prop].kind).radius_mm;
         // Hands pass through tables and floors: a prop let go inside one starts from outside it.
@@ -2474,7 +2484,9 @@ mod tests {
     fn a_fast_release_throws_with_the_averaged_hand_velocity() {
         let from = Vec3::new(250, 1_100, -300);
         let v = Vec3::new(0, 3_000, -2_000);
-        let (world, events, _) = throw(real_time(), from, v, Vec3::ZERO);
+        let mut t = real_time();
+        t.props.throw_boost_permille = 1_000;
+        let (world, events, _) = throw(t, from, v, Vec3::ZERO);
         assert!(events.contains(&Event::Threw {
             hand: Hand::Right,
             prop: 0
@@ -2488,7 +2500,7 @@ mod tests {
         // A jittery last frame (12 mm off the path) moves the throw by 12 mm / 67 ms = 180 mm/s,
         // not by the 1.4 m/s it would if the throw used the last frame alone.
         let jitter = Vec3::new(12, 0, 0);
-        let (world, _, _) = throw(real_time(), from, v, jitter);
+        let (world, _, _) = throw(t, from, v, jitter);
         let (g, _) = flight(&world, 0);
         let change = (g.velocity - f.velocity).length();
         assert!(change <= 200, "{change}: {:?}", g.velocity);
@@ -3384,7 +3396,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_prop_keeps_its_offset_and_turns_with_the_hand() {
+    fn a_held_prop_sits_in_the_palm_and_turns_with_the_hand() {
         let hand = Vec3::new(0, 1_200, -300);
         let level = room_with(&[(
             PropKind::Bottle,
@@ -3397,17 +3409,76 @@ mod tests {
         rig.hands[RIGHT].grip = true;
         rig.hold(&mut world, 1);
         assert_eq!(world.hand(Hand::Right).held, Some(0));
-        // 70 mm ahead of the hand (forward is -z), however the hand moves...
+        // Taken 70 mm off its centre, it moves to the hand and stays there, however the hand
+        // moves...
+        assert_eq!(world.props()[0].pos, hand);
         rig.pos[RIGHT] = hand + Vec3::new(100, 50, 0);
         rig.hold(&mut world, 1);
-        assert_eq!(world.props()[0].pos, rig.pos[RIGHT] + Vec3::new(0, 0, -70));
-        // ...and turns: facing +x, it is 70 mm along +x and lies along x.
+        assert_eq!(world.props()[0].pos, rig.pos[RIGHT]);
+        // ...and turns: facing +x, it lies along x.
         rig.hands[RIGHT].forward = Vec3::new(1, 0, 0);
         rig.hold(&mut world, 1);
         let p = world.props()[0];
-        assert_eq!(p.pos, rig.pos[RIGHT] + Vec3::new(70, 0, 0));
+        assert_eq!(p.pos, rig.pos[RIGHT]);
         assert_eq!(p.axis, Vec3::new(DIR_ONE, 0, 0));
         assert_eq!(p.tip(&world.tunables().props), p.pos + Vec3::new(120, 0, 0));
+    }
+
+    #[test]
+    fn a_bat_is_held_by_its_handle_wherever_it_is_taken() {
+        // Lying across the table (along x), taken by either end or the middle: it always points
+        // ahead out of the hand, never off to one side.
+        let hand = Vec3::new(0, 1_200, -300);
+        for dx in [-350, 0, 350] {
+            let level = room_with(&[(
+                PropKind::Bat,
+                hand + Vec3::new(dx, 0, 0),
+                Vec3::new(1, 0, 0),
+            )]);
+            let mut world = World::new(level, WorldTunables::default());
+            let mut rig = Rig::new();
+            rig.pos[RIGHT] = hand;
+            rig.hands[RIGHT].grip = true;
+            rig.hold(&mut world, 1);
+            assert_eq!(world.hand(Hand::Right).held, Some(0), "{dx}");
+            let p = world.props()[0];
+            assert_eq!(p.pos, hand + Vec3::new(0, 0, -300), "{dx}");
+            assert_eq!(p.axis, Vec3::new(0, 0, -DIR_ONE), "{dx}");
+        }
+    }
+
+    #[test]
+    fn a_throw_keeps_the_swings_peak_speed_and_is_boosted() {
+        // Let go 5 ticks (42 ms) after the hand stopped: the swing's speed still counts.
+        let from = Vec3::new(250, 1_100, 1_000);
+        let v = Vec3::new(0, 1_000, -3_000);
+        let released = |tunables: WorldTunables, speed: Vec3| {
+            let level = room_with(&[(PropKind::Mug, from, Vec3::new(0, 0, -1))]);
+            let mut world = World::new(level, tunables);
+            let mut rig = Rig::new();
+            rig.pos[RIGHT] = from;
+            rig.hands[RIGHT].grip = true;
+            rig.hold(&mut world, 30);
+            for k in 1..=12 {
+                rig.pos[RIGHT] = from + speed.travel(i64::from(TICK) * k);
+                rig.hold(&mut world, 1);
+            }
+            rig.hold(&mut world, 4);
+            rig.hands[RIGHT].grip = false;
+            rig.hold(&mut world, 1);
+            flight(&world, 0)
+        };
+        let (f, lethal) = released(real_time(), v);
+        assert!(lethal);
+        let boosted = v.scale(1_800, 1_000);
+        assert!((f.velocity - boosted).length() <= 54, "{:?}", f.velocity);
+        let mut t = real_time();
+        t.props.throw_boost_permille = 1_000;
+        let (f, _) = released(t, v);
+        assert!((f.velocity - v).length() <= 30, "{:?}", f.velocity);
+        // The hand's own speed decides, not the boosted one: 1.2 m/s is still a drop.
+        let (f, lethal) = released(real_time(), Vec3::new(0, 0, -1_200));
+        assert!(!lethal && f.velocity.length() <= 1_200, "{f:?}");
     }
 
     #[test]

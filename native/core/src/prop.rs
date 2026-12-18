@@ -20,8 +20,9 @@ use crate::weapon::{Gun, GunKind};
 pub const MAX_PROPS: usize = 32;
 /// How many kinds of prop there are.
 pub const PROP_KINDS: usize = 7;
-/// Hand samples kept to measure hand velocity: 16 ticks covers 133 ms at 120 Hz, 222 ms at 72 Hz.
-const TRACK: usize = 16;
+/// Hand samples kept to measure hand velocity: 24 ticks covers 192 ms at 120 Hz, enough for a
+/// throw's lookback and window together.
+const TRACK: usize = 24;
 
 /// What a prop is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -125,6 +126,14 @@ pub struct PropTunables {
     pub fist_radius_mm: i32,
     /// The real time over which a throw's velocity is averaged (not the last frame alone).
     pub throw_window_us: u32,
+    /// How long before the release that window may end (real time): the fastest one counts, since
+    /// a hand has usually slowed by the time the fingers let go.
+    pub throw_lookback_us: u32,
+    /// A throw leaves at this much of the hand's speed, in permille. A drop isn't boosted.
+    pub throw_boost_permille: i32,
+    /// Where the bat's centre sits in the hand's frame: the hand is near its handle's end. Guns
+    /// have their own grips, and everything else is held by its centre.
+    pub bat_grip: Vec3,
     /// The real time over which a punch's speed is measured: shorter, to catch the peak.
     pub punch_window_us: u32,
     /// Releases at least this fast (mm/s) are throws: lethal, and an action. Slower ones drop.
@@ -175,6 +184,9 @@ impl Default for PropTunables {
             reach_mm: 100,
             fist_radius_mm: 50,
             throw_window_us: 60_000,
+            throw_lookback_us: 80_000,
+            throw_boost_permille: 1_800,
+            bat_grip: Vec3::new(0, 0, 300), // The handle ends 130 mm behind the hand.
             punch_window_us: 30_000,
             throw_min_speed_mm_s: 1_500,
             throw_max_speed_mm_s: 25_000,
@@ -373,13 +385,37 @@ impl HandTracker {
     /// window, so one jittery tick reads as a small speed.
     #[must_use]
     pub fn velocity(&self, window_us: u32) -> Vec3 {
-        if self.count < 2 {
+        self.velocity_ending(0, window_us)
+    }
+
+    /// The fastest of the average velocities over `window_us` that ended within the last
+    /// `lookback_us`; the latest of equals. At most [`TRACK`]² / 2 samples read, on a release only.
+    #[must_use]
+    pub fn peak_velocity(&self, window_us: u32, lookback_us: u32) -> Vec3 {
+        let now_us = self.samples[self.newest].0;
+        let mut peak = self.velocity(window_us);
+        for end in 1..self.count {
+            let (at_us, _) = self.samples[(self.newest + TRACK - end) % TRACK];
+            if now_us - at_us > i64::from(lookback_us) {
+                break;
+            }
+            let v = self.velocity_ending(end, window_us);
+            if v.length() > peak.length() {
+                peak = v;
+            }
+        }
+        peak
+    }
+
+    /// [`Self::velocity`] as it was `end` samples ago.
+    fn velocity_ending(&self, end: usize, window_us: u32) -> Vec3 {
+        if self.count < end + 2 {
             return Vec3::ZERO;
         }
-        let (now_us, now) = self.samples[self.newest];
+        let (now_us, now) = self.samples[(self.newest + TRACK - end) % TRACK];
         let window = i64::from(window_us.max(1));
-        let mut then = self.samples[self.newest];
-        for back in 1..self.count {
+        let mut then = (now_us, now);
+        for back in end + 1..self.count {
             then = self.samples[(self.newest + TRACK - back) % TRACK];
             if now_us - then.0 >= window {
                 break;
@@ -514,5 +550,33 @@ mod tests {
         // 3 m/s + 960 mm/s.
         assert!((j.x - v.x).abs() <= 130 && (j.y + 120).abs() <= 10, "{j:?}");
         assert_eq!(HandTracker::default().velocity(60_000), Vec3::ZERO);
+        assert_eq!(
+            HandTracker::default().peak_velocity(60_000, 80_000),
+            Vec3::ZERO
+        );
+    }
+
+    #[test]
+    fn peak_velocity_finds_the_fastest_recent_window_only() {
+        // 10 ticks at 4 m/s, then `still` ticks at rest.
+        let tracker = |still: usize| {
+            let mut tr = HandTracker::default();
+            let (mut t, mut x) = (0_i64, 0);
+            for i in 0..=10 + still {
+                tr.push(t, Vec3::new(x, 0, 0));
+                t += 10_000;
+                x += if i < 10 { 40 } else { 0 };
+            }
+            tr
+        };
+        let late = tracker(5);
+        assert_eq!(late.velocity(60_000).x, 667, "the last window has slowed");
+        assert_eq!(late.peak_velocity(60_000, 80_000).x, 4_000);
+        // The fast window ended 50 ms ago: a shorter lookback sees only part of it.
+        assert_eq!(late.peak_velocity(60_000, 50_000).x, 4_000);
+        assert_eq!(late.peak_velocity(60_000, 40_000).x, 3_333);
+        assert_eq!(late.peak_velocity(60_000, 0), late.velocity(60_000));
+        // Long over: nothing left of it.
+        assert_eq!(tracker(13).peak_velocity(60_000, 60_000), Vec3::ZERO);
     }
 }

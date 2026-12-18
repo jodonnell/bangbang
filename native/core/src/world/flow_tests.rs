@@ -593,8 +593,10 @@ fn a_player_bullet_kills_an_enemy_at_once_and_it_stops_firing() {
 #[test]
 fn a_thrown_prop_kills_an_enemy_at_once() {
     // Throw the bottle at its chest as it stands aiming 4 m away: 9 m/s, aimed a little high for
-    // the drop.
-    let mut world = begun(arena_with(vec![pistol_in_front()]), prompt(real_time()));
+    // the drop (no boost: it flies as the hand moved).
+    let mut t = real_time();
+    t.props.throw_boost_permille = 1_000;
+    let mut world = begun(arena_with(vec![pistol_in_front()]), prompt(t));
     run(&mut world, 2_000, |_, _| Rig::new(), |w, _| aiming(w));
     let bottle = world
         .props()
@@ -620,6 +622,11 @@ fn a_thrown_prop_kills_an_enemy_at_once() {
     assert_eq!(world.hand(Hand::Right).held, Some(bottle));
     // Wind up behind the release point and swing through it.
     let back = from - v.travel(12 * i64::from(TICK));
+    // It jumps there, so it settles first: the jump mustn't count as the swing.
+    rig.pos[RIGHT] = back;
+    for _ in 0..20 {
+        rig.step(&mut world, &mut events);
+    }
     for k in 0..=12 {
         rig.pos[RIGHT] = back + v.travel(k * i64::from(TICK));
         rig.hands[RIGHT].grip = k < 12;

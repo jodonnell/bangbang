@@ -102,8 +102,10 @@ enum Pivot {
 }
 
 /// A world with the test room's boxes and turret, one prop of `kind` at [`CENTRE`] and a right
-/// hand that has just grabbed it from 60 mm above (a gun snaps to its grip).
-fn grabbed(kind: PropKind, t: WorldTunables) -> (World, Rig) {
+/// hand that has just grabbed it from 60 mm above (a gun snaps to its grip; a bat is held 60 mm
+/// above its middle, so it turns about its centre with the hand almost still).
+fn grabbed(kind: PropKind, mut t: WorldTunables) -> (World, Rig) {
+    t.props.bat_grip = Vec3::new(0, -60, 0);
     let level = LevelDesc {
         props: vec![PropSpot {
             kind,
@@ -1143,6 +1145,7 @@ fn either_hand_deflects_and_only_the_swinging_bat_does() {
             };
             let mut s = Swinger::new(PropKind::Bat, hand, Swing::Arm, 6_000, 0.0);
             let still = Vec3::new(0, if guarded { 1_600 } else { 900 }, -800);
+            let bat_grip = s.world.tunables().props.bat_grip;
             let mut level = s.world.level().clone();
             level.props.push(PropSpot {
                 kind: PropKind::Bat,
@@ -1152,7 +1155,7 @@ fn either_hand_deflects_and_only_the_swinging_bat_does() {
             s.world = World::new(level, real_time());
             let pose = |s: &Swinger, k: i32| {
                 let mut r = s.rig(k);
-                r.pos[other.index()] = still + Vec3::new(0, 60, 0);
+                r.pos[other.index()] = still - Vec3::new(bat_grip.z, 0, 0);
                 r.hands[other.index()] = HandInput {
                     forward: Vec3::new(1, 0, 0),
                     grip: true,
@@ -1218,6 +1221,7 @@ fn beside_a_brawler(ahead: i32) -> (World, Rig) {
     }];
     let mut t = WorldTunables::default(); // Slow time: it barely moves while we swing.
     t.flow.first_wave_delay_us = 0;
+    t.props.bat_grip = Vec3::new(0, 0, ahead);
     let mut world = World::new(level, t);
     let mut rig = Rig::new();
     rig.pos[RIGHT] = hand;

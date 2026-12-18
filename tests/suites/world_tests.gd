@@ -69,8 +69,8 @@ func _tunables() -> void:
 	_check(fresh.enemy_telegraph_us == 700000 and fresh.flow_start_radius_mm == 100, "spot checks: telegraph, start")
 	var base := fresh.core_hash()
 	var names := GameTunables.core_property_names()
-	# WorldTunables' leaves: time 11, world and body 10, props 29, guns 3 x 9, enemies 20, flow 3.
-	_check(names.size() == 100, "every core field has a property (%d)" % names.size())
+	# WorldTunables' leaves: time 11, world and body 10, props 32, guns 3 x 9, enemies 20, flow 3.
+	_check(names.size() == 103, "every core field has a property (%d)" % names.size())
 	var hashes := {}
 	var reaching := 0
 	for name: String in names:
