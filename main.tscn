@@ -1,6 +1,7 @@
-[gd_scene load_steps=3 format=3]
+[gd_scene load_steps=4 format=3]
 
 [ext_resource type="GameTunables" path="res://tunables.tres" id="1_tunables"]
+[ext_resource type="PresentationTunables" path="res://presentation.tres" id="2_presentation"]
 
 [sub_resource type="Environment" id="Environment_room"]
 background_mode = 1
@@ -20,6 +21,7 @@ light_energy = 0.8
 
 [node name="World" type="GameWorld" parent="."]
 tunables = ExtResource("1_tunables")
+presentation = ExtResource("2_presentation")
 
 [node name="PlayerStart" type="Marker3D" parent="."]
 

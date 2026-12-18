@@ -1,8 +1,9 @@
 //! `PropView`s: one placeholder mesh node per prop slot, made at load and synced from the core's
 //! props each tick by transform: resting, held (in the hand's frame, so a gun's barrel is the
 //! hand's forward), thrown or falling (the core's spin, for drawing only), carried by an enemy
-//! (hidden while that enemy hasn't come in). A view's visibility is set only when it changes, and
-//! a prop at rest that hasn't moved costs a comparison.
+//! (in its hand, posed with its arm, `enemy_views.rs`; hidden while that enemy hasn't come in). A
+//! view's visibility is set only when it changes, and a prop at rest that hasn't moved costs a
+//! comparison.
 //!
 //! The meshes are low-poly primitives with distinct silhouettes, one per kind, made once and
 //! shared: a pistol (short slide, angled grip), a shotgun (long double tube, pump, stock), an SMG
@@ -16,10 +17,11 @@ use game_core::fixed::Vec3;
 use game_core::prop::{Prop, PropKind, PropState, PROP_KINDS};
 use game_core::weapon::GunStats;
 use game_core::world::{World, WorldTunables};
-use godot::classes::{ArrayMesh, MeshInstance3D, Node3D, StandardMaterial3D};
+use godot::classes::{ArrayMesh, MeshInstance3D, Node3D, ShaderMaterial};
 use godot::prelude::*;
 
 use crate::convert::{axis_basis, frame_basis, metres, unit};
+use crate::enemy_views::ArmRig;
 use crate::look;
 use crate::mesh::MeshBuilder;
 
@@ -90,7 +92,7 @@ fn upright() -> Transform3D {
 
 /// A core hand-frame offset (mm, +z forward) relative to the gun's centre (`grip`), in the prop's
 /// local frame (m, -z forward).
-fn local(offset: Vec3, grip: Vec3) -> Vector3 {
+pub(crate) fn local(offset: Vec3, grip: Vec3) -> Vector3 {
     let d = metres(offset - grip);
     Vector3::new(d.x, d.y, -d.z)
 }
@@ -215,7 +217,7 @@ impl PropViews {
     pub(crate) fn new(
         world: &World,
         parent: &mut Gd<Node3D>,
-        material: &Gd<StandardMaterial3D>,
+        material: &Gd<ShaderMaterial>,
     ) -> Self {
         let meshes = prop_meshes(world.tunables());
         let mut nodes = Vec::with_capacity(world.props().len());
@@ -243,8 +245,8 @@ impl PropViews {
         self.nodes.get(i).cloned()
     }
 
-    /// Moves each view to its prop.
-    pub(crate) fn sync(&mut self, world: &World) {
+    /// Moves each view to its prop (an enemy's gun into its hand, posed by `arms`).
+    pub(crate) fn sync(&mut self, world: &World, arms: &ArmRig) {
         for (i, p) in world.props().iter().enumerate() {
             let Some(node) = self.nodes.get_mut(i) else {
                 break;
@@ -254,7 +256,7 @@ impl PropViews {
                 continue;
             }
             self.last[i] = Some(*p);
-            let transform = prop_transform(world, p);
+            let transform = prop_transform(world, p, arms);
             let show = transform.is_some();
             if let Some(t) = transform {
                 node.set_transform(t);
@@ -285,15 +287,14 @@ impl PropViews {
 }
 
 /// Where prop `p` is drawn, or `None` when it is hidden (an enemy's gun before the enemy comes
-/// in).
-fn prop_transform(world: &World, p: &Prop) -> Option<Transform3D> {
+/// in). A carried gun is in its enemy's hand, as `arms` poses it (at the core's muzzle once the
+/// arm is up, where the core has it while the enemy aims and fires).
+fn prop_transform(world: &World, p: &Prop, arms: &ArmRig) -> Option<Transform3D> {
     let basis = match p.state {
         PropState::Held { hand, .. } => frame_basis(&world.hand(hand).frame),
         PropState::Carried { enemy } => {
-            if !world.enemies().get(enemy).is_some_and(|e| e.is_active()) {
-                return None;
-            }
-            axis_basis(unit(p.axis))
+            let e = world.enemies().get(enemy).filter(|e| e.is_active())?;
+            return Some(arms.hold(e, world.now_us(), &world.tunables().enemies));
         }
         PropState::Thrown(f) | PropState::Falling(f) => {
             let spin_axis = unit(p.spin_axis);

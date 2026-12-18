@@ -1,10 +1,13 @@
 //! game_core as a GDExtension: the node classes. Game rules stay in the core.
 
+mod audio;
 mod bullet_field;
+mod burst;
 mod convert;
 mod effects;
 mod enemy_views;
 mod flat;
+mod flow_views;
 mod frame_stream;
 mod game_root;
 mod game_world;
@@ -13,9 +16,11 @@ mod input;
 mod look;
 mod mesh;
 mod player_rig;
+mod presentation;
 mod prop_views;
 mod recorder;
 mod room;
+mod scenery;
 mod tunables;
 mod xr;
 

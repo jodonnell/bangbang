@@ -247,7 +247,7 @@ pub enum KillCause {
     Punched,
 }
 
-/// An enemy's death, with what the view needs to shatter it.
+/// An enemy's death, with what the view needs to burst it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Kill {
     pub enemy: usize,
@@ -255,7 +255,7 @@ pub struct Kill {
     /// Its feet and facing (length [`DIR_ONE`]) when it died.
     pub pos: Vec3,
     pub facing: Vec3,
-    /// Where it was hit, and the hit's velocity (mm/s): the shatter's push.
+    /// Where it was hit, and the hit's velocity (mm/s): the burst's push.
     pub at: Vec3,
     pub impulse: Vec3,
     /// The gun it dropped (now falling), if it had one.

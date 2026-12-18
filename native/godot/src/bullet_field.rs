@@ -16,7 +16,7 @@
 //! yellow.
 //!
 //! The same walk over the pool spots near misses: an enemy bullet that comes within
-//! `near_mm` of the eyes counts once (for a haptic pulse), at no extra scan.
+//! `near_mm` of the eyes counts once (for a haptic pulse and a whizz), at no extra scan.
 
 use game_core::bullet::{Bullet, Team, MAX_BULLETS};
 use game_core::fixed::{Vec3, US_PER_S};
@@ -129,11 +129,18 @@ impl BulletField {
     }
 
     /// Draws `bullets` (the pool's slots) and returns how many enemy bullets came within
-    /// `near_mm` of `eyes` for the first time this tick. Uploads only when something changed.
-    pub(crate) fn sync(&mut self, bullets: &[Bullet], eyes: Vec3, near_mm: i32) -> u32 {
+    /// `near_mm` of `eyes` for the first time this tick, and where the first of them is (m, for
+    /// the whizz). Uploads only when something changed.
+    pub(crate) fn sync(
+        &mut self,
+        bullets: &[Bullet],
+        eyes: Vec3,
+        near_mm: i32,
+    ) -> (u32, Option<Vector3>) {
         let near_sq = u64::from(near_mm.unsigned_abs()).pow(2);
         let mut changed = false;
         let mut near_misses = 0;
+        let mut near_at = None;
         let mut highest = 0;
         let buffer = self.buffer.as_mut_slice();
         let ptr = buffer.as_ptr() as usize;
@@ -151,6 +158,7 @@ impl BulletField {
             if b.owner == Team::Enemy && !self.near[slot] && (b.pos - eyes).length_sq() <= near_sq {
                 self.near[slot] = true;
                 near_misses += 1;
+                near_at = near_at.or(Some(metres(b.pos)));
             }
             write_streak(out, b);
             self.drawn[slot] = true;
@@ -166,7 +174,7 @@ impl BulletField {
             self.multimesh.set_buffer(&self.buffer);
         }
         self.set_visible(highest);
-        near_misses
+        (near_misses, near_at)
     }
 
     /// Shows slot 0 as a tiny streak at `at` (m), so the shader is compiled and the instanced

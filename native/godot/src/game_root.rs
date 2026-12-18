@@ -430,7 +430,7 @@ impl GameRoot {
         let focus = rig.stream_focus();
         if rig.holds_ticks() {
             drop(rig);
-            self.hold();
+            self.hold(period_us);
             return Some(FrameTick {
                 frame,
                 period_us,
@@ -613,7 +613,11 @@ impl GameRoot {
 
     /// A frame without focus: counted apart, and the frame before it closed, so neither it nor the
     /// gap it leaves counts as a frame without a tick. The next tick starts afresh, one period long.
-    fn hold(&mut self) {
+    /// The world only lets its death flash fade on.
+    fn hold(&mut self, period_us: u32) {
+        if let Some(world) = self.world.as_mut() {
+            world.bind_mut().hold(period_us);
+        }
         self.unfocused_frames += 1;
         self.close_frame();
         self.frame = None;

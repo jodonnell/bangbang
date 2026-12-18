@@ -492,6 +492,11 @@ impl PlayerRig {
         self.hands.get(side).cloned().flatten()
     }
 
+    /// The camera's node, once the rig is ready (the death flash hangs on it).
+    pub(crate) fn camera_node(&self) -> Option<Gd<Node3D>> {
+        self.camera.as_ref().map(|c| c.clone().upcast())
+    }
+
     /// The camera's transform in the rig's space (the headset's, or the flat rig's head).
     pub(crate) fn camera_transform(&self) -> Transform3D {
         self.camera

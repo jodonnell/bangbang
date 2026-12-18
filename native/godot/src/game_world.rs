@@ -7,11 +7,19 @@
 //!    directions, its buttons), or, with the bot on (`--bot`, `set_bot()`), `game_core::bot`'s
 //!    input from the world as it stands (the tick's real length kept).
 //! 2. **Step.** One `World::step` into an event buffer made once and reused.
-//! 3. **Events** go to the views (muzzle flashes, a restart) and to haptics (one pulse a hand a
-//!    tick at most, see `haptics.rs`).
-//! 4. **Views** sync from the core's state: the bullets in one MultiMesh upload, the props and
-//!    enemies by transform (only those that moved), the start object and the room's tint when the
-//!    phase changes, the wrist gauge's uniform when the scale changes.
+//! 3. **Events** go to the views (muzzle flashes, a kill's burst, the death flash, a restart),
+//!    to sound (`audio.rs`: gunshots, clicks, throws, bursts, stings, at most a few a tick) and
+//!    to haptics (one pulse a hand a tick at most, see `haptics.rs`).
+//! 4. **Views** sync from the core's state: the bullets in one MultiMesh upload (and the near
+//!    misses it finds: a pulse and a whizz), the props and enemies by transform (only those that
+//!    moved; an enemy's arm and glint by its state and the world time, `enemy_views.rs`), the
+//!    start object, end messages and the room's tint when the phase changes (`flow_views.rs`),
+//!    the wrist gauge's uniform and the World bus' filter when the scale moves a step.
+//!
+//! **Effects time** (`fx_time`, a global shader uniform, seconds): what shader effects animate by
+//! (the burst). It follows world time while the world steps, so effects slow with it; while
+//! the world is frozen (won or dead) it runs on at `Feel::frozen_rate` of real time, so the last
+//! kill's burst still plays out; a restart sets it back to world time (0). Set once a tick.
 //!
 //! One bridge call a tick (`GameWorld::tick`, from `GameRoot`'s `_process`), no GDScript, no node
 //! created or freed and nothing allocated after load (docs/plan.md *Frame rate*).
@@ -42,20 +50,26 @@ use game_core::level::LevelDesc;
 use game_core::prop::{Hand, PropState};
 use game_core::world::{Event, Phase, World};
 use godot::classes::{
-    INode3D, MeshInstance3D, MultiMeshInstance3D, Node3D, Os, StandardMaterial3D,
+    INode3D, MeshInstance3D, MultiMeshInstance3D, Node3D, Os, RenderingServer, ShaderMaterial,
+    StandardMaterial3D,
 };
 use godot::prelude::*;
 
+use crate::audio::{Audio, Sound, TICK_WORLD_US};
 use crate::bullet_field::BulletField;
+use crate::burst::{fx_seconds, Bursts, BURSTS, FX_TIME};
 use crate::convert::{frame_basis, metres, snapshot_input, unit};
-use crate::effects::{start_object, Flashes, Gauge};
-use crate::enemy_views::EnemyViews;
+use crate::effects::{Flashes, Gauge};
+use crate::enemy_views::{ArmRig, EnemyViews};
+use crate::flow_views::{FlowViews, Message};
 use crate::haptics::{Haptics, PulseKind};
 use crate::input::{InputSnapshot, LEFT};
 use crate::look;
 use crate::player_rig::PlayerRig;
+use crate::presentation::{Feel, PresentationTunables};
 use crate::prop_views::PropViews;
 use crate::room;
+use crate::scenery;
 use crate::tunables::GameTunables;
 
 /// The command-line argument (after `--`) that hands the player's input to the bot.
@@ -67,6 +81,8 @@ const NEAR_MISS_MM: i32 = 300;
 /// Where the warm-up draws everything: this far ahead of the camera (m), this small.
 const WARM_AHEAD: f32 = 0.6;
 const WARM_SCALE: f32 = 0.001;
+/// The big clock on the front wall (`scenery.rs`), where the ticking comes from (m).
+const CLOCK_AT: Vector3 = Vector3::new(0.0, 2.3, -5.5);
 /// The bridge cost histogram: buckets of this many µs, the last one open-ended.
 const COST_BUCKET_US: u32 = 5;
 const COST_BUCKETS: usize = 200;
@@ -139,6 +155,13 @@ fn event_index(e: &Event) -> usize {
     }
 }
 
+/// Notes `fx` as sent in `sent` and gives it as the uniform's value. Used only as the argument of
+/// the call that sends it, so nothing is noted that wasn't sent.
+fn record_sent(sent: &mut Option<f32>, fx: f32) -> Variant {
+    *sent = Some(fx);
+    fx.to_variant()
+}
+
 fn phase_name(phase: Phase) -> &'static str {
     match phase {
         Phase::Start => "start",
@@ -156,11 +179,14 @@ struct Views {
     bullets: BulletField,
     props: PropViews,
     enemies: EnemyViews,
+    /// How enemies hold their arms (and guns).
+    arms: ArmRig,
     flashes: Flashes,
-    start: Gd<MeshInstance3D>,
-    start_shown: bool,
-    /// The lit material the props, enemies and gauge backing share.
-    lit: Gd<StandardMaterial3D>,
+    bursts: Bursts,
+    flow: FlowViews,
+    audio: Audio,
+    /// The material the props and the gauge's backing share.
+    lit: Gd<ShaderMaterial>,
 }
 
 /// What the bridge's ticks cost (µs of wall-clock time: input, step, events and views).
@@ -171,9 +197,12 @@ struct Cost {
     sum_us: u64,
     ticks: u64,
     histogram: [u32; COST_BUCKETS],
-    /// The most bullets alive in a measured tick, and the cost of the costliest tick with at
-    /// least half that many.
+    /// The most bullets alive in a measured tick.
     most_bullets: usize,
+    /// Ticks with a kill (a burst and its sound start): how many, their total and the dearest.
+    kill_ticks: u64,
+    kill_sum_us: u64,
+    kill_max_us: u32,
 }
 
 impl Cost {
@@ -185,7 +214,16 @@ impl Cost {
             ticks: 0,
             histogram: [0; COST_BUCKETS],
             most_bullets: 0,
+            kill_ticks: 0,
+            kill_sum_us: 0,
+            kill_max_us: 0,
         }
+    }
+
+    fn record_kill(&mut self, us: u32) {
+        self.kill_ticks += 1;
+        self.kill_sum_us += u64::from(us);
+        self.kill_max_us = self.kill_max_us.max(us);
     }
 
     fn record(&mut self, us: u32, bullets: usize) {
@@ -225,6 +263,10 @@ pub(crate) struct GameWorld {
     /// The core's constants (`res://tunables.tres`); the core's defaults without one.
     #[export]
     tunables: Option<Gd<GameTunables>>,
+    /// The views' and sound's feel values (`res://presentation.tres`); defaults without one.
+    #[export]
+    presentation: Option<Gd<PresentationTunables>>,
+    feel: Feel,
     world: Option<World>,
     events: Vec<Event>,
     views: Option<Views>,
@@ -238,6 +280,10 @@ pub(crate) struct GameWorld {
     real_us: i64,
     /// World steps run.
     steps: u64,
+    /// Effects time (µs; see the module docs), and the seconds last sent to the shaders.
+    fx_us: i64,
+    fx_sent: Option<f32>,
+    fx_name: StringName,
     counts: [u64; EVENT_NAMES.len() + 1],
     cost: Cost,
 }
@@ -248,6 +294,8 @@ impl INode3D for GameWorld {
         Self {
             base,
             tunables: None,
+            presentation: None,
+            feel: Feel::default(),
             world: None,
             events: World::new_event_buffer(),
             views: None,
@@ -259,8 +307,20 @@ impl INode3D for GameWorld {
             warm_left: WARM_FRAMES,
             real_us: 0,
             steps: 0,
+            fx_us: 0,
+            fx_sent: None,
+            fx_name: StringName::from(FX_TIME),
             counts: [0; EVENT_NAMES.len() + 1],
             cost: Cost::new(),
+        }
+    }
+
+    /// Stops every sound as the world leaves the tree (a quit, a test unloading the scene) and
+    /// lets the audio thread mix a few times: a stopped sound's playback is freed only by a later
+    /// mix, and one still pending at exit is reported as leaked. Teardown only, never in play.
+    fn exit_tree(&mut self) {
+        if let Some(views) = self.views.as_mut() {
+            views.audio.stop_and_settle();
         }
     }
 
@@ -269,6 +329,10 @@ impl INode3D for GameWorld {
             .tunables
             .as_ref()
             .map_or_else(Default::default, |t| t.bind().to_core());
+        self.feel = self
+            .presentation
+            .as_ref()
+            .map_or_else(Feel::default, |p| p.bind().to_feel());
         let world = World::new(LevelDesc::arena(), tunables);
         self.build_views(&world);
         self.world = Some(world);
@@ -307,6 +371,7 @@ impl GameWorld {
     fn restart_level(&mut self) {
         if let Some(world) = self.world.as_mut() {
             world.restart();
+            self.fx_us = world.now_us();
         }
         if self.bot.is_some() {
             self.set_bot(true);
@@ -488,7 +553,143 @@ impl GameWorld {
     /// The start object's node.
     #[func]
     fn start_object_view(&self) -> Option<Gd<MeshInstance3D>> {
-        self.views.as_ref().map(|v| v.start.clone())
+        self.views.as_ref().map(|v| v.flow.start.clone())
+    }
+
+    /// Enemy `i`'s view as drawn: {shown, arm_dir (world, unit), glint_shown, glint_size (m),
+    /// glint_at (world), light_shown, light_fill, light_at}. Allocates: for tests.
+    #[func]
+    fn enemy_view_info(&self, i: i64) -> VarDictionary {
+        let (Ok(i), Some(v)) = (usize::try_from(i), self.views.as_ref()) else {
+            return VarDictionary::new();
+        };
+        v.enemies.info(i)
+    }
+
+    /// When enemy `i`'s telegraph started and how long it is (world µs), while it aims: {start,
+    /// length}; empty otherwise. For tests.
+    #[func]
+    fn enemy_telegraph(&self, i: i64) -> VarDictionary {
+        let Some(world) = self.world.as_ref() else {
+            return VarDictionary::new();
+        };
+        let Some(e) = usize::try_from(i).ok().and_then(|i| world.enemies().get(i)) else {
+            return VarDictionary::new();
+        };
+        let length = world.tunables().enemies.telegraph_us;
+        match e.state {
+            EnemyState::Aiming { fire_at_us } => vdict! {
+                "start" => fire_at_us - i64::from(length),
+                "length" => i64::from(length),
+            },
+            _ => VarDictionary::new(),
+        }
+    }
+
+    /// The burst pool's size.
+    #[func]
+    fn burst_count(&self) -> i64 {
+        i64::try_from(BURSTS).unwrap_or(0)
+    }
+
+    /// Burst instance `i`: {shown, enemy, kill_time (s), push, hit, position, facing,
+    /// started_usec, lifetime_usec}. Allocates: for tests.
+    #[func]
+    fn burst_info(&self, i: i64) -> VarDictionary {
+        let (Ok(i), Some(v)) = (usize::try_from(i), self.views.as_ref()) else {
+            return VarDictionary::new();
+        };
+        v.bursts.info(i)
+    }
+
+    /// Bursts shown now, and started so far: {shown, started}.
+    #[func]
+    fn burst_counts(&self) -> VarDictionary {
+        let (shown, started) = self
+            .views
+            .as_ref()
+            .map_or((0, 0), |v| (v.bursts.shown(), v.bursts.started_total));
+        vdict! {
+            "shown" => i64::try_from(shown).unwrap_or(0),
+            "started" => i64::try_from(started).unwrap_or(0),
+        }
+    }
+
+    /// Effects time (µs; see the module docs).
+    #[func]
+    fn fx_usec(&self) -> i64 {
+        self.fx_us
+    }
+
+    /// The effects time last sent to the shaders (s; -1 before the first). The server can't be
+    /// asked for a global uniform outside the editor, so this is what `record_sent` noted as it
+    /// was sent.
+    #[func]
+    fn fx_sent(&self) -> f64 {
+        self.fx_sent.map_or(-1.0, f64::from)
+    }
+
+    /// Gun `kind`'s geometry from the core's weapon data ("pistol", "shotgun", "smg"): {muzzle,
+    /// grip}, mm in the hand's frame (x right, y up, z forward). Allocates: for tests.
+    #[func]
+    fn gun_geometry(&self, kind: GString) -> VarDictionary {
+        use game_core::weapon::GunKind;
+        let kind = match kind.to_string().as_str() {
+            "pistol" => GunKind::Pistol,
+            "shotgun" => GunKind::Shotgun,
+            "smg" => GunKind::Smg,
+            _ => return VarDictionary::new(),
+        };
+        let Some(world) = self.world.as_ref() else {
+            return VarDictionary::new();
+        };
+        let stats = world.tunables().guns.stats(kind);
+        let mm = |v: game_core::fixed::Vec3| Vector3i::new(v.x, v.y, v.z);
+        vdict! { "muzzle" => mm(stats.muzzle), "grip" => mm(stats.grip) }
+    }
+
+    /// Asks for `sound` (by its name in `sound_info()`'s counts) at `at` with this tick's, through
+    /// the same limits as the world's events (a whizz through its gap): a seam for tests. Unknown
+    /// names are ignored.
+    #[func]
+    fn want_sound(&mut self, sound: GString, at: Vector3) {
+        let Some(sound) = Sound::from_name(&sound.to_string()) else {
+            return;
+        };
+        if let Some(v) = self.views.as_mut() {
+            match sound {
+                Sound::Whizz => v.audio.whizz(at, self.real_us),
+                _ => v.audio.play(sound, at),
+            }
+        }
+    }
+
+    /// The flow's views: {flash_shown, flash_fade, flash_parent, message ("", "dead", "won"),
+    /// celebrating, start_shown, dead_text, message_at, dead_width, won_width (m)}. Allocates: for tests.
+    #[func]
+    fn flow_info(&self) -> VarDictionary {
+        self.views
+            .as_ref()
+            .map_or_else(VarDictionary::new, |v| v.flow.info())
+    }
+
+    /// Sound so far: {played, dropped, warmed, world_voices, player_voices, counts {name: n},
+    /// last, last_at, last_bus, step}. Allocates: for tests.
+    #[func]
+    fn sound_info(&self) -> VarDictionary {
+        self.views
+            .as_ref()
+            .map_or_else(VarDictionary::new, |v| v.audio.info())
+    }
+
+    /// Sets the World bus as for time scale `scale` (0 to 1), as a tick does: a seam for tests.
+    #[func]
+    fn follow_audio_scale(&mut self, scale: f64) {
+        let min = self.min_scale();
+        if let Some(v) = self.views.as_mut() {
+            #[allow(clippy::cast_possible_truncation)] // 0 to 1.
+            v.audio.follow_scale(scale as f32, min);
+        }
     }
 
     /// Flashes shown so far and up now: {shown, up}.
@@ -600,6 +801,15 @@ impl GameWorld {
             "p99" => i64::from(c.quantile(0.99)),
             "max" => i64::from(c.max_us),
             "most_bullets" => n(u64::try_from(c.most_bullets).unwrap_or(0)),
+            "kill_ticks" => n(c.kill_ticks),
+            "kill_mean" => if c.kill_ticks > 0 {
+                #[allow(clippy::cast_precision_loss)]
+                let m = c.kill_sum_us as f64 / c.kill_ticks as f64;
+                m
+            } else {
+                0.0
+            },
+            "kill_max" => i64::from(c.kill_max_us),
             "uploads" => n(uploads),
             "buffer_moves" => n(moves),
         }
@@ -609,12 +819,14 @@ impl GameWorld {
 impl GameWorld {
     /// Builds the room and every view under this node. Load time only.
     fn build_views(&mut self, world: &World) {
-        let lit = look::lit();
+        let lit = look::clockwork(false);
+        let turning = look::clockwork(true);
         let glow = look::glow();
         let (room, room_material) = room::build(world.level());
         let mut base = self.to_gd().upcast::<Node3D>();
         base.add_child(&room);
         let level = world.level();
+        base.add_child(&scenery::build(level, &turning));
         let (lo, hi) = level
             .boxes
             .iter()
@@ -632,31 +844,43 @@ impl GameWorld {
         let mut prop_root = group("Props");
         let mut enemy_root = group("Enemies");
         let mut flash_root = group("Flashes");
+        let mut burst_root = group("Bursts");
+        let mut flow_root = group("Flow");
+        let mut sound_root = group("Sounds");
+        let feel = self.feel;
         let props = PropViews::new(world, &mut prop_root, &lit);
-        let enemies = EnemyViews::new(world, &mut enemy_root, &lit);
+        let enemies = EnemyViews::new(world, &mut enemy_root, &turning, &glow, &feel);
         let flashes = Flashes::new(&mut flash_root, &glow);
+        let bursts = Bursts::new(world, &mut burst_root, &feel);
         #[allow(clippy::cast_precision_loss)] // Millimetres.
         let radius = world.tunables().flow.start_radius_mm as f32 / 1_000.0;
-        let mut start = start_object(radius, &glow);
-        if let Some(at) = level.start {
-            start.set_position(metres(at));
-        }
-        base.add_child(&start);
+        let home = level.start.map_or(Vector3::ZERO, metres);
+        let flow = FlowViews::new(
+            &mut flow_root,
+            radius,
+            home,
+            metres(level.player_spot),
+            &feel,
+        );
+        let audio = Audio::new(&mut sound_root, &feel);
         self.views = Some(Views {
             room,
             room_material,
             bullets,
             props,
+            arms: enemies.rig(),
             enemies,
             flashes,
-            start,
-            start_shown: false,
+            bursts,
+            flow,
+            audio,
             lit,
         });
     }
 
-    /// Takes the rig: the bot shows its poses on it, the gauge goes on its left hand, and on the
-    /// headset haptics go to its controllers. `GameRoot` calls this once it is ready.
+    /// Takes the rig: the bot shows its poses on it, the gauge goes on its left hand, the death
+    /// flash on its camera, and on the headset haptics go to its controllers. `GameRoot` calls
+    /// this once it is ready.
     pub(crate) fn attach_rig(&mut self, rig: Gd<PlayerRig>) {
         let lit = self.views.as_ref().map(|v| v.lit.clone());
         if let (Some(mut hand), Some(lit)) = (rig.bind().hand_node(LEFT), lit) {
@@ -667,6 +891,9 @@ impl GameWorld {
                 .is_none_or(|t| t.bind().shows_scale_gauge());
             gauge.set_visible(shown);
             self.gauge = Some(gauge);
+        }
+        if let (Some(camera), Some(views)) = (rig.bind().camera_node(), self.views.as_mut()) {
+            views.flow.attach_camera(&camera);
         }
         if rig.bind().uses_xr() {
             if let Some(interface) = crate::xr::openxr() {
@@ -701,25 +928,75 @@ impl GameWorld {
             },
             None => snapshot_input(snapshot, tick_us),
         };
+        let (before, was_frozen) = (
+            world.now_us(),
+            matches!(world.phase(), Phase::Won | Phase::Dead),
+        );
         world.step(&input, &mut self.events);
         self.real_us += i64::from(tick_us);
         self.steps += 1;
-        self.route_events();
+        // Effects time (module docs).
+        if self.events.first() == Some(&Event::Restarted) {
+            self.fx_us = world.now_us();
+        } else if was_frozen {
+            #[allow(clippy::cast_possible_truncation)] // A tick's µs.
+            let frozen = (f64::from(tick_us) * f64::from(self.feel.frozen_rate.max(0.0))) as i64;
+            self.fx_us += frozen;
+        } else {
+            self.fx_us += world.now_us() - before;
+        }
+        let killed = self
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::EnemyKilled(_)));
+        self.route_events(before);
         self.sync_views();
+        if let Some(views) = self.views.as_mut() {
+            // Real time for the death flash's fade.
+            views.flow.tick(tick_us);
+        }
         self.haptics.flush(self.real_us);
         let bullets = self.world.as_ref().map_or(0, World::live_bullets);
         let us = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
         self.cost.record(us, bullets);
+        if killed {
+            self.cost.record_kill(us);
+        }
         if self.bot.is_some() {
             self.show_bot();
         }
     }
 
-    /// Sends this tick's events to the views and haptics, and counts them.
-    fn route_events(&mut self) {
+    /// A frame of `frame_us` with the ticks held (the XR session has no focus). The world doesn't
+    /// step, but the death flash fades on: it must never stay over the whole view.
+    pub(crate) fn hold(&mut self, frame_us: u32) {
+        if let Some(views) = self.views.as_mut() {
+            views.flow.tick(frame_us);
+        }
+    }
+
+    /// The world's slowest time scale (0 to 1).
+    fn min_scale(&self) -> f32 {
+        #[allow(clippy::cast_precision_loss)] // Parts per million.
+        self.world
+            .as_ref()
+            .map_or(0.0, |w| w.tunables().time.min_scale as f32 / 1e6)
+    }
+
+    /// Sends this tick's events to the views, sound and haptics, and counts them: one arm an event
+    /// kind, so a new event's effects are a new arm here. The world's clock ticks first (`before`
+    /// is the world time the tick started at).
+    fn route_events(&mut self, before: i64) {
         let (Some(world), Some(views)) = (self.world.as_ref(), self.views.as_mut()) else {
             return;
         };
+        let fx = self.fx_us;
+        views.audio.begin_tick();
+        let playing = matches!(world.phase(), Phase::Playing);
+        if playing && world.now_us() / TICK_WORLD_US > before / TICK_WORLD_US {
+            views.audio.play(Sound::Tick, CLOCK_AT);
+        }
+        let hand_at = |hand: Hand| metres(world.hand(hand).frame.pos);
         for e in &self.events {
             self.counts[event_index(e)] += 1;
             let h = &mut self.haptics;
@@ -734,13 +1011,25 @@ impl GameWorld {
                         let stats = world.tunables().guns.stats(gun);
                         let at = game_core::weapon::muzzle(stats, &frame);
                         views.flashes.fire(metres(at), unit(frame.forward));
+                        let sound = match gun {
+                            game_core::weapon::GunKind::Pistol => Sound::GunPistol,
+                            game_core::weapon::GunKind::Shotgun => Sound::GunShotgun,
+                            game_core::weapon::GunKind::Smg => Sound::GunSmg,
+                        };
+                        views.audio.play(sound, metres(at));
                     }
                 }
-                Event::GunClicked { hand, .. } => h.want(hand.index(), PulseKind::Click),
-                Event::Threw { hand, .. } => h.want(hand.index(), PulseKind::Throw),
+                Event::GunClicked { hand, .. } => {
+                    h.want(hand.index(), PulseKind::Click);
+                    views.audio.play(Sound::Click, hand_at(hand));
+                }
+                Event::Threw { hand, .. } => {
+                    h.want(hand.index(), PulseKind::Throw);
+                    views.audio.play(Sound::Throw, hand_at(hand));
+                }
                 Event::BulletBlocked { hand, .. } => h.want(hand.index(), PulseKind::Block),
                 Event::TargetPunched { hand, .. } => h.want(hand.index(), PulseKind::Punch),
-                Event::EnemyFired { enemy, .. } => {
+                Event::EnemyFired { enemy, prop } => {
                     if let Some(e) = world.enemies().get(enemy) {
                         let t = &world.tunables().enemies;
                         let muzzle = e.muzzle(t);
@@ -752,14 +1041,42 @@ impl GameWorld {
                             toward
                         };
                         views.flashes.fire(metres(muzzle), forward);
+                        let sound = match world.props().get(prop).and_then(|p| p.kind.gun()) {
+                            Some(game_core::weapon::GunKind::Shotgun) => Sound::EnemyShotgun,
+                            _ => Sound::EnemyPistol,
+                        };
+                        views.audio.play(sound, metres(muzzle));
                     }
                 }
-                Event::LevelStarted => h.want_both(PulseKind::Start),
-                Event::PlayerKilled { .. } => h.want_both(PulseKind::Death),
-                // First in its tick: what the old run left (flashes, pulses asked for) goes
-                // before the new run's events (LevelStarted's pulse) are routed.
+                Event::EnemyAiming { enemy, .. } | Event::EnemyWindup { enemy, .. } => {
+                    if let Some(e) = world.enemies().get(enemy) {
+                        let at = metres(e.muzzle(&world.tunables().enemies));
+                        views.audio.play(Sound::Ratchet, at);
+                    }
+                }
+                Event::EnemyKilled(kill) => {
+                    views.bursts.start(&kill, fx);
+                    views.audio.play(Sound::Burst, metres(kill.at));
+                }
+                Event::LevelStarted => {
+                    h.want_both(PulseKind::Start);
+                    views.audio.play(Sound::Start, Vector3::ZERO);
+                }
+                Event::PlayerKilled { .. } => {
+                    h.want_both(PulseKind::Death);
+                    views.flow.flash();
+                    views.audio.play(Sound::Death, Vector3::ZERO);
+                }
+                Event::LevelWon => views.audio.play(Sound::Win, Vector3::ZERO),
+                // First in its tick: what the old run left (flashes, bursts, the death flash,
+                // sounds, pulses asked for) goes before the new run's events (LevelStarted's
+                // pulse and chime) are routed.
                 Event::Restarted => {
                     views.flashes.clear();
+                    views.bursts.clear();
+                    views.flow.clear_flash();
+                    views.audio.stop_all();
+                    views.audio.begin_tick();
                     h.reset();
                 }
                 _ => {}
@@ -772,24 +1089,32 @@ impl GameWorld {
     fn on_restart(&mut self) {
         if let Some(views) = self.views.as_mut() {
             views.flashes.clear();
+            views.bursts.clear();
+            views.flow.clear_flash();
+            views.audio.stop_all();
         }
         self.haptics.reset();
     }
 
     /// Moves every view to the world's state.
     fn sync_views(&mut self) {
+        let min_scale = self.min_scale();
         let (Some(world), Some(views)) = (self.world.as_ref(), self.views.as_mut()) else {
             return;
         };
         views.flashes.tick();
-        let near = views
+        let (near, near_at) = views
             .bullets
             .sync(world.bullets(), world.eyes(), NEAR_MISS_MM);
         if near > 0 {
             self.haptics.want_both(PulseKind::NearMiss);
+            if let Some(at) = near_at {
+                views.audio.whizz(at, self.real_us);
+            }
         }
-        views.props.sync(world);
+        views.props.sync(world, &views.arms);
         views.enemies.sync(world);
+        views.bursts.tick(self.fx_us);
         let phase = world.phase();
         if self.shown_phase != Some(phase) {
             self.shown_phase = Some(phase);
@@ -799,15 +1124,25 @@ impl GameWorld {
                 Phase::Start | Phase::Playing => look::TINT_NONE,
             };
             views.room_material.set_albedo(tint);
-            let show = world.start_object().is_some();
-            if views.start_shown != show {
-                views.start_shown = show;
-                views.start.set_visible(show);
-            }
+            let message = match phase {
+                Phase::Won => Message::Won,
+                Phase::Dead => Message::Dead,
+                Phase::Start | Phase::Playing => Message::None,
+            };
+            views
+                .flow
+                .show(world.start_object().is_some(), phase == Phase::Won, message);
         }
+        #[allow(clippy::cast_precision_loss)] // Parts per million.
+        let scale = world.clock().model().scale() as f32 / 1e6;
+        views.audio.follow_scale(scale, min_scale);
         if let Some(gauge) = self.gauge.as_mut() {
-            #[allow(clippy::cast_precision_loss)] // Parts per million.
-            gauge.show(world.clock().model().scale() as f32 / 1e6);
+            gauge.show(scale);
+        }
+        let fx = fx_seconds(self.fx_us);
+        if self.fx_sent != Some(fx) {
+            RenderingServer::singleton()
+                .global_shader_parameter_set(&self.fx_name, &record_sent(&mut self.fx_sent, fx));
         }
     }
 
@@ -826,7 +1161,7 @@ impl GameWorld {
     }
 
     /// Draws every view tiny in front of the camera (`on`), or puts them back (`!on`): see the
-    /// module docs.
+    /// module docs. Every sound plays once, silently.
     fn warm(&mut self, on: bool) {
         let camera = self
             .rig
@@ -837,6 +1172,12 @@ impl GameWorld {
                 Basis::from_scale(Vector3::splat(WARM_SCALE)),
                 Vector3::new(0.0, 0.0, -WARM_AHEAD),
             );
+        let home = self
+            .world
+            .as_ref()
+            .and_then(|w| w.level().start)
+            .map_or(Vector3::ZERO, metres);
+        let fx = self.fx_us;
         let Some(views) = self.views.as_mut() else {
             return;
         };
@@ -844,22 +1185,13 @@ impl GameWorld {
         views.props.warm(at);
         views.enemies.warm(at);
         views.flashes.warm(at);
+        views.bursts.warm(at, fx);
+        views.flow.warm(at, home);
+        views.audio.warm(on);
         views.bullets.warm(at.map(|t| t.origin));
-        if let Some(t) = at {
-            views.start.set_transform(t);
-        }
-        views.start.set_visible(on);
-        views.start_shown = on;
         if !on {
-            if let Some(start) = self.world.as_ref().and_then(|w| w.level().start) {
-                views
-                    .start
-                    .set_transform(Transform3D::new(Basis::IDENTITY, metres(start)));
-            }
             // The next sync shows what the world has.
             self.shown_phase = None;
-            views.start_shown = false;
-            views.start.set_visible(false);
         }
     }
 }

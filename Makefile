@@ -10,7 +10,7 @@ GD_FILES = $$(find . -name '*.gd' -not -path './build/*' -not -path './.godot/*'
 .PHONY: run native-lib native-test native-lint native-format format check-format lint \
 	import check-warnings test smoke screenshots validate windows rename \
 	android-template openxr-vendors quest-apk quest-install quest-log check-headset-lock \
-	check-quest-export quest-reports quest-soak drops check-drops check-quest-soak
+	check-quest-export quest-reports quest-soak drops check-drops check-quest-soak sounds check-sounds
 
 ## Names a project made from the template: make rename NAME=my-game
 rename:
@@ -73,13 +73,23 @@ test: native-lib
 smoke: native-lib
 	GODOT="$(GODOT)" tools/run_godot.sh smoke --quit-after 120 -- --demo-poses --bot
 
+## Writes the game's sounds into assets/audio/ (tools/gen_sounds.py: synthesized, deterministic, stdlib
+## only). Commit the WAVs; Godot imports them (their .import files are committed too).
+sounds:
+	python3 tools/gen_sounds.py assets/audio
+
+## Self-test for the sound generator (tools/check_sounds.sh): two runs write the same bytes, and they
+## are the committed assets/audio/*.wav.
+check-sounds:
+	@tools/check_sounds.sh
+
 ## Saves a screenshot of the main scene to build/screens/ (needs a display).
 screenshots: native-lib
 	$(GODOT) --path . --script res://tools/screenshot.gd
 
 ## The gate for every change.
 validate: native-lint native-test check-format lint check-warnings test smoke check-headset-lock \
-	check-quest-export check-drops check-quest-soak
+	check-quest-export check-drops check-quest-soak check-sounds
 	@echo "validate: all checks passed"
 
 ## The Quest build (README *Quest build*; not part of validate, needs the Android SDK and NDK).

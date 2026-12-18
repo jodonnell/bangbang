@@ -10,6 +10,7 @@ const BOT_MAX_FRAMES := 2000
 const ROOM_MIN := Vector3(-4.2, -0.2, -5.7)
 const ROOM_SIZE := Vector3(8.4, 3.4, 8.4)
 const VERTICES_PER_BLOCK := 36
+const ROOM_MAX_VERTICES := 30000
 const HEAD := Vector3(0, 1.6, 0)
 const AIM_HAND := Vector3(0.25, 1.3, -0.35)
 ## The pistol's muzzle sits this far above the hand (the core's default, m).
@@ -107,10 +108,23 @@ func _room() -> void:
 	_check(mesh.get_surface_count() == 1, "the room is one surface (one draw call)")
 	var arrays := mesh.surface_get_arrays(0)
 	var vertices: PackedVector3Array = arrays[Mesh.ARRAY_VERTEX]
-	var expected: int = VERTICES_PER_BLOCK * (int(counts["boxes"]) + int(counts["doorways"]))
-	_check(vertices.size() == expected, "a block per box and doorway (%d vertices)" % vertices.size())
+	var blocks: int = VERTICES_PER_BLOCK * (int(counts["boxes"]) + int(counts["doorways"]))
+	_check(
+		vertices.size() > blocks and vertices.size() <= ROOM_MAX_VERTICES,
+		"faces cut into cells for the baked light, within the budget (%d vertices)" % vertices.size()
+	)
 	var colors: PackedColorArray = arrays[Mesh.ARRAY_COLOR]
-	_check(colors.size() == vertices.size(), "vertex-coloured by box kind")
+	_check(colors.size() == vertices.size(), "vertex-coloured by box kind and light")
+	var under_lamp := 0.0
+	var in_corner := 1.0
+	for i in vertices.size():
+		if absf(vertices[i].y) < 0.001 and vertices[i].distance_to(Vector3(-2.1, 0, -2.4)) < 0.3:
+			under_lamp = maxf(under_lamp, colors[i].get_luminance())
+		if absf(vertices[i].y) < 0.001 and vertices[i].distance_to(Vector3(-4, 0, 2.5)) < 0.3:
+			in_corner = minf(in_corner, colors[i].get_luminance())
+	_check(under_lamp > in_corner * 1.5, "a pool of light under a lamp (%.2f, %.2f)" % [under_lamp, in_corner])
+	var material := room.material_override as BaseMaterial3D
+	_check(material.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED, "the light is baked, not real-time")
 	var aabb := mesh.get_aabb()
 	_check(aabb.position.is_equal_approx(ROOM_MIN), "the room starts at the walls' outside (%s)" % aabb.position)
 	_check(aabb.size.is_equal_approx(ROOM_SIZE), "and spans the arena (%s)" % aabb.size)
@@ -425,7 +439,7 @@ func _bot_playthrough() -> void:
 	_check(_world.enemies_shown() == 0, "no enemy shown after the last kill")
 	_check(most_drawn >= 1, "bullets were drawn")
 	var tint := _world.room_tint()
-	_check(tint.g > tint.r and tint.g > tint.b, "the room turns green when won (%s)" % tint)
+	_check(tint.r > 1.2 and tint.r > tint.b, "the lamps burn up warm when won (%s)" % tint)
 	_check(_world.start_object_view().visible, "the start object comes back")
 	_check(_world.haptic_total() >= 9, "haptics fired (%d)" % _world.haptic_total())
 	var seen := {}

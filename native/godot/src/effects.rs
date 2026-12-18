@@ -1,5 +1,5 @@
-//! The small views: muzzle flashes (a pool shown for a few frames after a shot), the floating
-//! start object, and the time-scale gauge on the left wrist. All made at load; in play they only
+//! The small views: muzzle flashes (a pool shown for a few frames after a shot) and the time-scale
+//! gauge on the left wrist (the start object is in `flow_views.rs`). All made at load; in play they only
 //! move, show, hide, or (the gauge) set one shader uniform when its value changes.
 
 use godot::classes::{MeshInstance3D, Node3D, ShaderMaterial, StandardMaterial3D};
@@ -113,19 +113,6 @@ impl Flashes {
     }
 }
 
-/// The start object: a mint sphere of the start's grab radius.
-pub(crate) fn start_object(radius: f32, material: &Gd<StandardMaterial3D>) -> Gd<MeshInstance3D> {
-    let mut b = MeshBuilder::new();
-    b.sphere(Vector3::ZERO, radius, 6, 10, look::START);
-    let mut node = MeshInstance3D::new_alloc();
-    node.set_name("StartObject");
-    node.set_mesh(&b.commit());
-    node.set_material_override(material);
-    node.set_cast_shadows_setting(godot::classes::geometry_instance_3d::ShadowCastingSetting::OFF);
-    node.set_visible(false);
-    node
-}
-
 /// The time-scale gauge on the left wrist: a dark backing and a bar whose fill (a shader uniform)
 /// is the world's time scale, from cold blue (stopped) to white (real time).
 #[derive(Debug)]
@@ -142,7 +129,7 @@ const GAUGE_AT: Vector3 = Vector3::new(0.0, 0.035, 0.075);
 
 impl Gauge {
     /// The gauge, as a child of `hand` (the left hand's node).
-    pub(crate) fn new(hand: &mut Gd<Node3D>, backing_material: &Gd<StandardMaterial3D>) -> Self {
+    pub(crate) fn new(hand: &mut Gd<Node3D>, backing_material: &Gd<ShaderMaterial>) -> Self {
         let mut root = Node3D::new_alloc();
         root.set_name("ScaleGauge");
         root.set_position(GAUGE_AT);
@@ -151,7 +138,7 @@ impl Gauge {
             Vector3::new(0.0, -0.003, 0.0),
             Vector3::new(0.088, 0.006, 0.016),
             Basis::IDENTITY,
-            look::ENEMY_VISOR,
+            look::BACKING,
         );
         let mut backing = MeshInstance3D::new_alloc();
         backing.set_name("Backing");

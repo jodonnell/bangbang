@@ -68,6 +68,15 @@ renderer/rendering_method.mobile="gl_compatibility"
 ; Android (the Quest) needs ETC2/ASTC textures.
 textures/vram_compression/import_etc2_astc=true
 
+[shader_globals]
+
+; Effects time (s): what shader effects (a kill's burst, turning keys and gears) animate by. The bridge sets it once a
+; tick: world time while the level plays, so effects slow with the world (native/godot/src/game_world.rs).
+fx_time={
+"type": "float",
+"value": 0.0
+}
+
 [xr]
 
 ; The Quest build (docs/plan.md *Platform*): OpenXR starts only on Android, so desktop runs and the

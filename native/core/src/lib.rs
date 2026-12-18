@@ -14,6 +14,8 @@
 //! - `world`: ties it together, one `step` per physics tick, and the level's flow (start, waves,
 //!   win, death, restart).
 //! - `pose`: the bridge's float boundary: headset poses (metres, floats) to a tick's integer input.
+//! - `burst`: the pieces a killed automaton flies apart into, laid out once at load (presentation
+//!   data, kept here to be unit-tested).
 //! - `bot`: a scripted player that plays the level through, for tests and headset soaks.
 //! - `frame_stream`: the per-frame stream's rows and lines, and the queue the main thread hands
 //!   them to a writer through.
@@ -25,6 +27,7 @@
 mod alloc_count;
 pub mod bot;
 pub mod bullet;
+pub mod burst;
 pub mod clock;
 pub mod display;
 pub mod drops;
