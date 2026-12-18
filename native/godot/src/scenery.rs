@@ -13,12 +13,21 @@ use crate::convert::metres;
 use crate::look;
 use crate::mesh::MeshBuilder;
 use crate::room::{door_panels, LAMPS};
+use crate::surfaces::noise;
 
 /// How far the scenery stands off its wall (m).
 const OFF_WALL: f32 = 0.035;
 /// A doorway frame's width and depth (m).
 const FRAME: f32 = 0.07;
 const FRAME_DEPTH: f32 = 0.05;
+
+/// How far down a lamp's shaft of light shows (m).
+const SHAFT: f32 = 1.5;
+/// The dust: how many motes, and how far each drifts (m).
+const MOTES: usize = 160;
+const DRIFT: f32 = 0.14;
+/// The longest piece of a rail or beam (m): each corner is lit by the lamps near it.
+const PIECE: f32 = 0.5;
 
 /// The scenery's node.
 pub(crate) fn build(level: &LevelDesc, material: &Gd<ShaderMaterial>) -> Gd<MeshInstance3D> {
@@ -191,7 +200,7 @@ fn rails(b: &mut MeshBuilder, inner: (Vector3, Vector3), doors: &[(Vector3, Vect
                     } else {
                         (Vector3::new(w0, y0, at), Vector3::new(w1, y1, start))
                     };
-                    b.cuboid(min, max, Transform3D::IDENTITY, look::TRIM);
+                    pieces(b, min, max, look::TRIM);
                 }
                 at = end;
             }
@@ -204,13 +213,34 @@ fn beams(b: &mut MeshBuilder, inner: (Vector3, Vector3)) {
     let (lo, hi) = inner;
     for z in [-4.9_f32, -3.65, -1.9, 0.3, 2.1] {
         if z > lo.z && z < hi.z {
-            b.cuboid(
+            pieces(
+                b,
                 Vector3::new(lo.x, hi.y - 0.13, z - 0.08),
                 Vector3::new(hi.x, hi.y, z + 0.08),
-                Transform3D::IDENTITY,
                 look::BEAM,
             );
         }
+    }
+}
+
+/// A long box in pieces of at most [`PIECE`] along its longer side.
+fn pieces(b: &mut MeshBuilder, min: Vector3, max: Vector3, color: Color) {
+    let size = max - min;
+    let along = if size.x > size.z {
+        Vector3::RIGHT * size.x
+    } else {
+        Vector3::BACK * size.z
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // A room's size.
+    let n = (along.length() / PIECE).ceil().clamp(1.0, 100.0) as u8;
+    let step = along / f32::from(n);
+    for i in 0..n {
+        b.cuboid(
+            min + step * f32::from(i),
+            max - step * f32::from(n - 1 - i),
+            Transform3D::IDENTITY,
+            color,
+        );
     }
 }
 
@@ -235,35 +265,100 @@ fn trim(b: &mut MeshBuilder, min: Vector3, max: Vector3) {
     }
 }
 
-/// The lamps' halos: one disc a lamp, in one mesh (`look::halo` turns them to the eye).
-pub(crate) fn halos() -> Gd<MeshInstance3D> {
-    const RADIUS: f32 = 0.42;
-    const SIDES: u8 = 20;
+/// What hangs in the air, in one mesh and one draw (`look::air`): a halo round each lamp, the
+/// shaft of light under it, and dust drifting through the shafts on effects time, so it hangs still
+/// when the world does.
+pub(crate) fn air() -> Gd<MeshInstance3D> {
+    const HALO: f32 = 0.42;
+    const MOTE: f32 = 0.0022;
     let mut b = MeshBuilder::new();
     for lamp in LAMPS {
         b.set_custom((lamp, 0.0), (Vector3::ZERO, 0.0));
-        let at = |i: u8| {
-            let a = std::f32::consts::TAU * f32::from(i % SIDES) / f32::from(SIDES);
-            Vector3::new(a.cos(), a.sin(), 0.0) * RADIUS
-        };
-        for i in 0..SIDES {
-            b.triangle_colors(
-                [Vector3::ZERO, at(i), at(i + 1)],
-                [Color::WHITE, Color::BLACK, Color::BLACK],
-            );
-        }
+        spot(&mut b, HALO, 20, Color::WHITE);
+        b.set_custom((Vector3::ZERO, 0.0), (Vector3::ZERO, -1.0));
+        shaft(&mut b, lamp);
+    }
+    for i in 0..MOTES {
+        let r = |seed: u32| noise(i, 3, seed);
+        let lamp = LAMPS[i % LAMPS.len()];
+        // Down the shaft and out from its middle, more of them low, where it is wide.
+        let down = 0.15 + r(1).sqrt() * (SHAFT + 0.2);
+        let out = r(2).sqrt() * shaft_radius(down);
+        let turn = std::f32::consts::TAU * r(3);
+        let at = lamp + Vector3::new(out * turn.cos(), -down, out * turn.sin());
+        let each_way = Vector3::new(0.25 + r(4) * 0.4, 0.15 + r(5) * 0.3, 0.25 + r(6) * 0.4);
+        b.set_custom((at, DRIFT), (each_way, std::f32::consts::TAU * r(7)));
+        let bright = 0.8 + 0.5 * r(8) - 0.25 * down;
+        spot(
+            &mut b,
+            MOTE * (0.7 + r(9) * 0.9),
+            5,
+            Color::from_rgb(bright, bright, bright),
+        );
     }
     let mut node = MeshInstance3D::new_alloc();
-    node.set_name("Halos");
+    node.set_name("Air");
     node.set_mesh(&b.commit_custom());
-    node.set_material_override(&look::halo());
-    // The shader puts the discs at the lamps: the mesh's own box is round the origin.
+    node.set_material_override(&look::air());
+    // The shader puts the discs in their places: the mesh's own box doesn't hold them.
     let (lo, hi) = LAMPS.iter().fold((LAMPS[0], LAMPS[0]), |(lo, hi), at| {
         (lo.coord_min(*at), hi.coord_max(*at))
     });
-    node.set_custom_aabb(Aabb::new(lo, hi - lo).grow(RADIUS));
+    let room = Aabb::new(lo, hi - lo).grow(shaft_radius(SHAFT) + DRIFT);
+    node.set_custom_aabb(room.expand(Vector3::new(lo.x, lo.y - SHAFT - 0.4, lo.z)));
     node.set_cast_shadows_setting(godot::classes::geometry_instance_3d::ShadowCastingSetting::OFF);
     node
+}
+
+/// A disc of `radius` about the origin, `middle` fading to black at its rim.
+fn spot(b: &mut MeshBuilder, radius: f32, sides: u8, middle: Color) {
+    let at = |i: u8| {
+        let a = std::f32::consts::TAU * f32::from(i % sides) / f32::from(sides);
+        Vector3::new(a.cos(), a.sin(), 0.0) * radius
+    };
+    for i in 0..sides {
+        b.triangle_colors(
+            [Vector3::ZERO, at(i), at(i + 1)],
+            [middle, Color::BLACK, Color::BLACK],
+        );
+    }
+}
+
+/// How wide a lamp's shaft is `down` below its bulb (m).
+fn shaft_radius(down: f32) -> f32 {
+    0.17 + 0.52 * down
+}
+
+/// The shaft of light under `lamp`: an open cone fading out downwards.
+fn shaft(b: &mut MeshBuilder, lamp: Vector3) {
+    const SIDES: u8 = 28;
+    const STEPS: u8 = 5;
+    let at = |i: u8, j: u8| {
+        let a = std::f32::consts::TAU * f32::from(i % SIDES) / f32::from(SIDES);
+        let part = f32::from(j) / f32::from(STEPS);
+        let out = Vector3::new(a.cos(), 0.0, a.sin());
+        let bright = 0.72 * (1.0 - part);
+        (
+            lamp + out * shaft_radius(part * SHAFT) + Vector3::DOWN * (part * SHAFT),
+            out,
+            Color::from_rgb(bright, bright, bright),
+        )
+    };
+    for i in 0..SIDES {
+        for j in 0..STEPS {
+            for (i, j) in [
+                (i, j),
+                (i + 1, j),
+                (i + 1, j + 1),
+                (i, j),
+                (i + 1, j + 1),
+                (i, j + 1),
+            ] {
+                let (p, normal, color) = at(i, j);
+                b.vertex(p, normal, color);
+            }
+        }
+    }
 }
 
 /// A lamp with its bulb at `at`, hanging from the ceiling at height `ceiling`.

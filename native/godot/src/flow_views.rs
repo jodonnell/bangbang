@@ -25,13 +25,14 @@ use crate::look::{self, shader_material};
 use crate::mesh::MeshBuilder;
 use crate::presentation::Feel;
 
-/// After `look::LIGHT`.
+/// After `look::light`.
 const START_SHADER: &str = r"
 // 1 after a win: bigger and brighter.
 uniform float celebrate = 0.0;
 
-varying vec3 world_normal;
+varying mediump vec3 world_normal;
 varying vec3 to_eye;
+varying mediump vec4 lamp;
 
 void vertex() {
 	float a = TIME * 1.3;
@@ -42,13 +43,15 @@ void vertex() {
 	VERTEX *= 1.0 + 0.06 * sin(TIME * 3.0) + 0.3 * celebrate;
 	VERTEX.y += 0.02 * sin(TIME * 2.0);
 	world_normal = mat3(MODEL_MATRIX) * n;
-	to_eye = CAMERA_POSITION_WORLD - (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec3 world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	to_eye = CAMERA_POSITION_WORLD - world;
+	lamp = lamps(world);
 }
 
 void fragment() {
 	float pulse = 0.8 + 0.2 * sin(TIME * 3.0);
 	// Half its own light, so it shows in the dark, half the lamps'.
-	vec3 lit = finish(COLOR, normalize(world_normal), normalize(to_eye));
+	vec3 lit = finish(COLOR, normalize(world_normal), normalize(to_eye), lamp);
 	ALBEDO = (COLOR.rgb * 0.45 + lit * 0.75) * pulse + vec3(0.35) * celebrate;
 }
 ";
@@ -116,7 +119,7 @@ impl FlowViews {
         winding_key(&mut b, radius);
         let start_material = shader_material(&format!(
             "shader_type spatial;\nrender_mode unshaded;\n{}{START_SHADER}",
-            look::LIGHT
+            look::light()
         ));
         let mut start = MeshInstance3D::new_alloc();
         start.set_name("StartObject");

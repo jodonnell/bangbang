@@ -135,10 +135,22 @@ func _room() -> void:
 	_check(under_lamp > in_corner * 1.5, "a pool of light under a lamp (%.2f, %.2f)" % [under_lamp, in_corner])
 	_check(shaded < clear * 0.85, "the cover's shadow beside it (%.2f, %.2f)" % [shaded, clear])
 	var uvs: PackedVector2Array = arrays[Mesh.ARRAY_TEX_UV]
-	_check(uvs.size() == vertices.size(), "with the wood's grain on it")
-	var material := room.material_override as BaseMaterial3D
-	_check(material.albedo_texture != null, "from a texture made at load")
-	_check(material.shading_mode == BaseMaterial3D.SHADING_MODE_UNSHADED, "the light is baked, not real-time")
+	_check(uvs.size() == vertices.size(), "with a texture laid on it")
+	var custom: PackedFloat32Array = arrays[Mesh.ARRAY_CUSTOM0]
+	var layers := {}
+	for i in vertices.size():
+		layers[roundi(custom[i * 4 + 3])] = true
+	_check(layers.size() == 3, "planks, wallpaper and panelling (%s)" % [layers.keys()])
+	var material := room.material_override as ShaderMaterial
+	var surfaces := material.get_shader_parameter("surfaces") as Texture2DArray
+	_check(surfaces != null and surfaces.get_layers() == 3, "a texture layer for each, made at load")
+	_check("unshaded" in material.shader.code, "the light is baked, not real-time")
+	var air := _world.find_children("Air", "MeshInstance3D", true, false)
+	_check(air.size() == 1, "the halos, shafts and dust are one mesh")
+	var air_mesh: MeshInstance3D = air[0]
+	_check(air_mesh.mesh.get_surface_count() == 1, "drawn in one call")
+	var air_material := air_mesh.material_override as ShaderMaterial
+	_check("fx_time" in air_material.shader.code, "the dust drifts on effects time, so it stops with the world")
 	var aabb := mesh.get_aabb()
 	_check(aabb.position.is_equal_approx(ROOM_MIN), "the room starts at the walls' outside (%s)" % aabb.position)
 	_check(aabb.size.is_equal_approx(ROOM_SIZE), "and spans the arena (%s)" % aabb.size)

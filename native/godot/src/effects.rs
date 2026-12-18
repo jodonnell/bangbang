@@ -30,7 +30,7 @@ pub(crate) struct Flashes {
 impl Flashes {
     pub(crate) fn new(parent: &mut Gd<Node3D>, material: &Gd<StandardMaterial3D>) -> Self {
         let mut b = MeshBuilder::new();
-        b.streak(1.0, 6, look::FLASH, look::FLASH);
+        b.streak(1.0, 6, [look::FLASH; 3]);
         let mesh = b.commit();
         let mut nodes = Vec::with_capacity(FLASHES);
         for i in 0..FLASHES {

@@ -60,7 +60,6 @@ use game_core::stress::Stress;
 use game_core::world::{Event, Phase, World};
 use godot::classes::{
     INode3D, MeshInstance3D, MultiMeshInstance3D, Node3D, Os, RenderingServer, ShaderMaterial,
-    StandardMaterial3D,
 };
 use godot::prelude::*;
 
@@ -189,7 +188,7 @@ struct Views {
     /// The node every view hangs under (freed with them when the level changes).
     root: Gd<Node3D>,
     room: Gd<MeshInstance3D>,
-    room_material: Gd<StandardMaterial3D>,
+    room_material: Gd<ShaderMaterial>,
     bullets: BulletField,
     props: PropViews,
     enemies: EnemyViews,
@@ -485,12 +484,13 @@ impl GameWorld {
         self.views.as_ref().map(|v| v.room.clone())
     }
 
-    /// The room's tint (its material's albedo).
+    /// The room's tint (its material's `tint`).
     #[func]
     fn room_tint(&self) -> Color {
         self.views
             .as_ref()
-            .map_or(look::TINT_NONE, |v| v.room_material.get_albedo())
+            .and_then(|v| v.room_material.get_shader_parameter("tint").try_to().ok())
+            .map_or(look::TINT_NONE, |t: Vector3| Color::from_rgb(t.x, t.y, t.z))
     }
 
     /// The level's box count and doorway count (what the room is built from).
@@ -905,7 +905,7 @@ impl GameWorld {
         base.add_child(&room);
         let level = world.level();
         base.add_child(&scenery::build(level, &turning));
-        base.add_child(&scenery::halos());
+        base.add_child(&scenery::air());
         let (lo, hi) = level
             .boxes
             .iter()
@@ -1218,7 +1218,10 @@ impl GameWorld {
                 Phase::Dead => look::TINT_DEAD,
                 Phase::Start | Phase::Playing => look::TINT_NONE,
             };
-            views.room_material.set_albedo(tint);
+            let tint = Vector3::new(tint.r, tint.g, tint.b);
+            views
+                .room_material
+                .set_shader_parameter("tint", &tint.to_variant());
             let message = match phase {
                 Phase::Won => Message::Won,
                 Phase::Dead => Message::Dead,

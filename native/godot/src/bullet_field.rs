@@ -52,7 +52,7 @@ void vertex() {
 }
 
 void fragment() {
-	// The vertex colours run from the head (white-hot) to the tail (orange); a player's bullet
+	// The vertex colours run from the head (white-hot) to the tail (an ember); a player's bullet
 	// takes their brightness in cyan.
 	float lum = dot(COLOR.rgb, vec3(0.3, 0.5, 0.2));
 	vec3 cyan = vec3(0.35, 0.95, 1.0) * (0.4 + 0.75 * lum);
@@ -84,7 +84,7 @@ impl BulletField {
     /// so no upload makes the server walk the instances for one.
     pub(crate) fn new(bounds: Aabb) -> Self {
         let mut mesh = MeshBuilder::new();
-        mesh.streak(NOSE, 6, look::ENEMY_BULLET_HEAD, look::ENEMY_BULLET_TAIL);
+        mesh.streak(NOSE, 8, look::ENEMY_BULLET);
         let mut multimesh = MultiMesh::new_gd();
         multimesh.set_transform_format(TransformFormat::TRANSFORM_3D);
         multimesh.set_mesh(&mesh.commit());

@@ -57,8 +57,9 @@ uniform float spin = 7.0;
 uniform float gravity = 6.0;
 uniform float lifetime = 2.0;
 
-varying vec3 world_normal;
+varying mediump vec3 world_normal;
 varying vec3 to_eye;
+varying mediump vec4 lamp;
 
 void vertex() {
 	float t = clamp(fx_time - kill_time, 0.0, lifetime);
@@ -74,11 +75,13 @@ void vertex() {
 	VERTEX = at + turn(VERTEX - centre, axis, a) * size;
 	vec3 n = turn(NORMAL, axis, a);
 	world_normal = mat3(MODEL_MATRIX) * n;
-	to_eye = CAMERA_POSITION_WORLD - (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec3 world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	to_eye = CAMERA_POSITION_WORLD - world;
+	lamp = lamps(world);
 }
 
 void fragment() {
-	ALBEDO = finish(COLOR, normalize(world_normal), normalize(to_eye));
+	ALBEDO = finish(COLOR, normalize(world_normal), normalize(to_eye), lamp);
 }
 ";
 
@@ -175,7 +178,7 @@ impl Bursts {
             "shader_type spatial;\nrender_mode unshaded, cull_disabled;\n\
              const float NEAR_HIT = {NEAR_HIT:?};\nconst float PUSH_EVERYWHERE = {PUSH_EVERYWHERE:?};\n\
              const float PUSH_NEAR = {PUSH_NEAR:?};\nconst float FLOOR = {FLOOR:?};\n{}{SHADER}",
-            look::LIGHT
+            look::light()
         ));
         let mut nodes = Vec::with_capacity(BURSTS);
         let mut materials = Vec::with_capacity(BURSTS);

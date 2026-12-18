@@ -22,6 +22,7 @@ mod prop_views;
 mod recorder;
 mod room;
 mod scenery;
+mod surfaces;
 mod tunables;
 mod xr;
 

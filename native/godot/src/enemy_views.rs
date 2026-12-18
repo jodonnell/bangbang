@@ -255,10 +255,28 @@ pub(crate) fn body_mesh(t: &EnemyTunables) -> MeshBuilder {
         Vector3::new(0.0, hip, 0.0),
         Vector3::new(0.0, top, 0.0),
         torso_r,
-        18,
+        28,
         look::BRASS,
     );
     let middle = (hip + top) / 2.0;
+    // A belt between the panels' rows, and bands over and under them.
+    for (y, high) in [(middle, 0.013), (hip - 0.004, 0.008), (top + 0.004, 0.008)] {
+        b.tube(
+            (-(y - high), -(y + high)),
+            (torso_r + 0.006, torso_r + 0.006),
+            28,
+            Transform3D::new(up, Vector3::ZERO),
+            look::BRASS_DARK,
+        );
+    }
+    // Rivets down the strips between the panels.
+    for i in 0_u8..6 {
+        let a = std::f32::consts::TAU * f32::from(i) / 6.0;
+        let out = Vector3::new(a.cos(), 0.0, a.sin());
+        for y in [hip + 0.035, middle - 0.045, middle + 0.045, top - 0.035] {
+            b.rivet(out * torso_r + Vector3::UP * y, out, 0.011, look::SPRING);
+        }
+    }
     for i in 0_u8..6 {
         let angle = std::f32::consts::TAU * (f32::from(i) + 0.5) / 6.0;
         for heights in [(hip + 0.01, middle - 0.02), (middle + 0.02, top - 0.01)] {
@@ -273,6 +291,22 @@ pub(crate) fn body_mesh(t: &EnemyTunables) -> MeshBuilder {
         }
     }
     let head = Vector3::new(0.0, m(t.head_height_mm), 0.0);
+    // The neck: rings between the shoulders and the head.
+    for i in 0_u8..3 {
+        let y = top + torso_r - 0.012 + 0.017 * f32::from(i);
+        let r = 0.074 - 0.007 * f32::from(i);
+        b.tube(
+            (-y, -(y + 0.013)),
+            (r, r * 0.94),
+            18,
+            Transform3D::new(up, Vector3::ZERO),
+            if i == 1 {
+                look::SPRING
+            } else {
+                look::BRASS_DARK
+            },
+        );
+    }
     // Flat behind the clock face.
     b.cut_sphere(
         head,
@@ -281,6 +315,7 @@ pub(crate) fn body_mesh(t: &EnemyTunables) -> MeshBuilder {
         look::BRASS,
     );
     clock_face(&mut b, face_at(t), head_r * FACE_RADIUS, true);
+    b.shade(|p, n| body_shade(p, n, (hip, top), torso_r));
     // The left arm, hanging (the mirror of the right's rest).
     let rig = ArmRig::new(t, &Feel::default());
     let root = Vector3::new(-rig.root.x, rig.root.y, rig.root.z);
@@ -315,6 +350,29 @@ pub(crate) fn body_mesh(t: &EnemyTunables) -> MeshBuilder {
     }
     b.spin(Vector3::ZERO, Vector3::UP, 0.0);
     b
+}
+
+/// How open a point `p` of the body, facing `n`, is (0 dark to 1): shaded under the torso, round
+/// the neck, between the legs and towards the floor. `hips` is the torso's axis, bottom and top.
+fn body_shade(p: Vector3, n: Vector3, hips: (f32, f32), torso_r: f32) -> f32 {
+    let (hip, top) = hips;
+    let crotch = hip - torso_r;
+    // The legs: darkest where they meet the torso, and inside.
+    let leg = if p.y < hip - 0.02 && p.x.hypot(p.z) < torso_r {
+        let under = smoothstep(crotch - 0.22, crotch + 0.06, p.y);
+        let inside = (-n.x * p.x.signum()).max(0.0);
+        (1.0 - 0.55 * under) * (1.0 - 0.35 * inside)
+    } else {
+        1.0
+    };
+    let neck = top + torso_r;
+    let collar = 1.0
+        - 0.5
+            * (1.0 - smoothstep(0.0, 0.06, (p.y - neck).abs()))
+            * (1.0 - smoothstep(0.07, 0.13, p.x.hypot(p.z)));
+    let floor = 0.6 + 0.4 * smoothstep(0.0, 0.35, p.y);
+    let down = 1.0 - 0.3 * (-n.y).max(0.0);
+    leg * collar * floor * down
 }
 
 /// An arm along local -z from its shoulder (the origin) to its hand at `length`, at `t`: an enamel

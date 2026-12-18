@@ -85,10 +85,11 @@ const SPEED: f32 = 28.0;
 /// Changes smaller than this aren't sent.
 const STILL: f32 = 0.002;
 
-/// After `look::LIGHT` and [`closing`].
+/// After `look::light` and [`closing`].
 const SHADER: &str = r"
-varying vec3 world_normal;
+varying mediump vec3 world_normal;
 varying vec3 to_eye;
+varying mediump vec4 lamp;
 
 void vertex() {
 	// CUSTOM0: how far this vertex follows its finger's joints, from the palm out, and the finger.
@@ -97,11 +98,13 @@ void vertex() {
 	close_finger(v, n, CUSTOM0);
 	VERTEX = v;
 	world_normal = mat3(MODEL_MATRIX) * n;
-	to_eye = CAMERA_POSITION_WORLD - (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	vec3 world = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
+	to_eye = CAMERA_POSITION_WORLD - world;
+	lamp = lamps(world);
 }
 
 void fragment() {
-	ALBEDO = finish(COLOR, normalize(world_normal), normalize(to_eye));
+	ALBEDO = finish(COLOR, normalize(world_normal), normalize(to_eye), lamp);
 }
 ";
 
@@ -548,7 +551,7 @@ impl Model {
     fn shader(&self) -> String {
         format!(
             "shader_type spatial;\nrender_mode unshaded;\n{}{}{SHADER}",
-            look::LIGHT,
+            look::light(),
             closing(&self.joints)
         )
     }

@@ -1,7 +1,7 @@
 //! Building low-poly meshes at load: boxes, capsules, cylinders, spheres, gears, coils and pointed
 //! streaks, each with a vertex colour, merged into one indexed `ArrayMesh` surface (vertices alike
 //! in everything are shared). Round sides (tubes, spheres, plates) have smooth normals, so
-//! `look::LIGHT`'s highlights run round them; everything else is flat. Every view's geometry is
+//! `look::light`'s highlights run round them; everything else is flat. Every view's geometry is
 //! made here once, when the level loads; nothing is built during play.
 //!
 //! A mesh can carry two more `vec4`s a vertex for its shader ([`MeshBuilder::set_custom`],
@@ -206,6 +206,22 @@ impl MeshBuilder {
         }
     }
 
+    /// A rivet's head: a low dome of `radius` at `at`, standing out along `out` (unit).
+    pub(crate) fn rivet(&mut self, at: Vector3, out: Vector3, radius: f32, color: Color) {
+        const SIDES: u8 = 6;
+        let basis = Basis::looking_at(out);
+        let rim = |i: u8| {
+            let a = std::f32::consts::TAU * f32::from(i % SIDES) / f32::from(SIDES);
+            let way = basis * Vector3::new(a.cos(), a.sin(), 0.0);
+            (at + way * radius, (way + out * 0.4).normalized_or_zero())
+        };
+        for i in 0..SIDES {
+            for (p, n) in [(at + out * radius * 0.7, out), rim(i), rim(i + 1)] {
+                self.vertex(p, n, color);
+            }
+        }
+    }
+
     /// A sphere as [`MeshBuilder::sphere`]'s, its front cut flat at `front` (local z).
     pub(crate) fn cut_sphere(&mut self, at: Vector3, radius: f32, front: f32, color: Color) {
         let mut ball = Self::new();
@@ -271,9 +287,10 @@ impl MeshBuilder {
     }
 
     /// A pointed streak along local +z: a tip at `z = -nose`, widest (radius 1) at 0, a point at
-    /// `z = 1`. Scaled per instance into a bullet and its trail. `head` colours the front half,
-    /// `tail` the back.
-    pub(crate) fn streak(&mut self, nose: f32, sides: u32, head: Color, tail: Color) {
+    /// `z = 1`. Scaled per instance into a bullet and its trail. Its colours run through `colors`:
+    /// the tip, the widest part, the back.
+    pub(crate) fn streak(&mut self, nose: f32, sides: u32, colors: [Color; 3]) {
+        let [head, middle, tail] = colors;
         let ring = |i: u32| {
             let a = std::f32::consts::TAU * frac(i, sides);
             Vector3::new(a.cos(), a.sin(), 0.0)
@@ -281,8 +298,8 @@ impl MeshBuilder {
         let (front, back) = (Vector3::new(0.0, 0.0, -nose), Vector3::new(0.0, 0.0, 1.0));
         for i in 0..sides {
             let (a, b) = (ring(i), ring(i + 1));
-            self.triangle(front, a, b, head);
-            self.triangle(back, b, a, tail);
+            self.triangle_colors([front, a, b], [head, middle, middle]);
+            self.triangle_colors([back, b, a], [tail, middle, middle]);
         }
     }
 
@@ -405,6 +422,20 @@ impl MeshBuilder {
         };
         for i in 0..sides {
             self.triangle(t.origin, at(i), at(i + 1), color);
+        }
+    }
+
+    /// Darkens every vertex so far by `open` (0 dark to 1 as it is) at its place and normal: the
+    /// shade where parts meet. A colour's gloss stays.
+    pub(crate) fn shade(&mut self, open: impl Fn(Vector3, Vector3) -> f32) {
+        for ((color, at), normal) in self
+            .colors
+            .iter_mut()
+            .zip(&self.vertices)
+            .zip(&self.normals)
+        {
+            let k = open(*at, *normal).clamp(0.0, 1.0);
+            *color = Color::from_rgba(color.r * k, color.g * k, color.b * k, color.a);
         }
     }
 
