@@ -1,9 +1,20 @@
 //! game_core as a GDExtension: the node classes. Game rules stay in the core.
 
+mod bullet_field;
+mod convert;
+mod effects;
+mod enemy_views;
 mod flat;
 mod game_root;
+mod game_world;
+mod haptics;
 mod input;
+mod look;
+mod mesh;
 mod player_rig;
+mod prop_views;
+mod room;
+mod tunables;
 mod xr;
 
 // godot-rust's entry point is an unsafe trait impl; a module of its own so the allow stays local.

@@ -589,6 +589,12 @@ impl World {
         self.clock.now_us()
     }
 
+    /// The player's eyes as of the last step (what enemies aim at), in mm.
+    #[must_use]
+    pub fn eyes(&self) -> Vec3 {
+        self.eyes
+    }
+
     #[must_use]
     pub fn clock(&self) -> &WorldClock {
         &self.clock

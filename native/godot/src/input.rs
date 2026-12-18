@@ -8,13 +8,15 @@
 //!
 //! ```text
 //! { "head": Transform3D, "head_tracked": bool,
-//!   "left":  { "transform": Transform3D, "tracked": bool,
+//!   "left":  { "transform": Transform3D, "tracked": bool, "aim": Basis,
 //!              "trigger": float, "trigger_pressed": bool, "grip": float, "grip_pressed": bool },
 //!   "right": { ...the same } }
 //! ```
 //!
 //! Reading one, a missing key takes its default: the identity transform, tracked, values 0, and a
-//! button pressed when its value reaches [`PRESS_THRESHOLD`].
+//! button pressed when its value reaches [`PRESS_THRESHOLD`]. `aim` (the way the hand points, see
+//! [`HandInput::aim`]) is written only when the hand has one, and read as the transform's basis
+//! when missing.
 //!
 //! An untracked hand presses nothing: whatever the source says, a snapshot's untracked hand has
 //! its trigger and grip at 0 and released, and keeps the transform of the tick before
@@ -39,6 +41,10 @@ pub(crate) struct HandInput {
     pub(crate) tracked: bool,
     /// The controller's grip pose in the rig's space.
     pub(crate) transform: Transform3D,
+    /// The controller's aim pose's basis, when it differs from the grip pose's (the headset's
+    /// controllers): the way the hand points, which the core's hand frame (a gun's barrel) takes.
+    /// `None` (the flat rig, scripts): the grip pose's basis.
+    pub(crate) aim: Option<Basis>,
     /// How far the trigger is pulled, 0 to 1.
     pub(crate) trigger: f32,
     pub(crate) trigger_pressed: bool,
@@ -52,6 +58,7 @@ impl Default for HandInput {
         Self {
             tracked: false,
             transform: Transform3D::IDENTITY,
+            aim: None,
             trigger: 0.0,
             trigger_pressed: false,
             grip: 0.0,
@@ -90,6 +97,7 @@ impl InputSnapshot {
                 *hand = HandInput {
                     tracked: false,
                     transform: last.transform,
+                    aim: last.aim,
                     ..HandInput::default()
                 };
             }
@@ -129,6 +137,11 @@ impl InputSnapshot {
 }
 
 impl HandInput {
+    /// The basis the hand points by: the aim pose's, or the grip pose's without one.
+    pub(crate) fn aim_basis(&self) -> Basis {
+        self.aim.unwrap_or(self.transform.basis)
+    }
+
     /// A scripted hand's defaults: tracked at the identity, nothing pressed.
     fn scripted_default() -> Self {
         Self {
@@ -138,14 +151,18 @@ impl HandInput {
     }
 
     fn to_dictionary(self) -> VarDictionary {
-        vdict! {
+        let mut dict = vdict! {
             "transform" => self.transform,
             "tracked" => self.tracked,
             "trigger" => self.trigger,
             "trigger_pressed" => self.trigger_pressed,
             "grip" => self.grip,
             "grip_pressed" => self.grip_pressed,
+        };
+        if let Some(aim) = self.aim {
+            dict.set("aim", aim);
         }
+        dict
     }
 
     fn from_dictionary(dict: &VarDictionary) -> Self {
@@ -154,6 +171,9 @@ impl HandInput {
         Self {
             tracked: flag(dict, "tracked").unwrap_or(true),
             transform: transform(dict, "transform"),
+            aim: dict
+                .get("aim")
+                .and_then(|value| value.try_to::<Basis>().ok()),
             trigger,
             trigger_pressed: flag(dict, "trigger_pressed").unwrap_or(trigger >= PRESS_THRESHOLD),
             grip,

@@ -17,6 +17,7 @@ The main scene is now a 3D room with the player rig (`docs/plan.md`); the templa
 
 ```sh
 make run          # build the Rust extension and start the game
+make run ARGS=--bot  # the same, the scripted bot playing the level (the camera at its eyes), looping
 make validate     # every check: Rust lint and tests, GDScript format, lint and warnings, suites, smoke
 make screenshots  # a frame of the main scene into build/screens/ (needs a display)
 make windows      # a Windows build, from the Mac
@@ -37,6 +38,8 @@ Without a headset (`make run` on the Mac) the player rig takes mouse and keyboar
 | Arrow keys (hold) | Moves both hands left, right, up and down |
 | Left / right mouse button (captured) | Right / left trigger |
 | Q / E (hold) | Left / right grip |
+
+Grab the floating mint sphere over the table (Q or E with a hand on it) to start the level; grab it again after a win or a death to restart. The table holds the guns and props; the tunables (time model, guns, props, enemies) are in `tunables.tres`, editable in the editor.
 
 The flat rig ticks 1/120 s a frame, as the headset does, so the window runs with vsync off, capped at 120 frames a second.
 

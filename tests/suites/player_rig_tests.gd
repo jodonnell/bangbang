@@ -84,7 +84,8 @@ func _scripted() -> void:
 
 func _hands_hide_untracked() -> void:
 	var hand_at := Transform3D(Basis.IDENTITY, Vector3(0.2, 1.1, -0.3))
-	_rig.script_poses([{"left": {"transform": hand_at}}])
+	var aim := Basis(Vector3.UP, 0.5)
+	_rig.script_poses([{"left": {"transform": hand_at, "aim": aim}}])
 	await _frames(2)
 	_rig.script_poses([{"left": {"tracked": false, "transform": Transform3D.IDENTITY}}])
 	await _frames(2)
@@ -94,6 +95,8 @@ func _hands_hide_untracked() -> void:
 	_check(not _game.snapshot()["left"]["tracked"], "the snapshot says the hand is untracked")
 	var kept: Transform3D = _game.snapshot()["left"]["transform"]
 	_check(kept.is_equal_approx(hand_at), "the snapshot keeps the untracked hand's last transform")
+	var kept_left: Dictionary = _game.snapshot()["left"]
+	_check(kept_left.get("aim") == aim, "and its last aim, so a held gun doesn't snap")
 	_rig.script_poses([{"left": {"transform": hand_at}}])
 	await _frames(2)
 	_check(left_hand.visible, "a hand tracked again shows")

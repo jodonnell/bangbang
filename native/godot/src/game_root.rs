@@ -13,17 +13,21 @@
 //! does not use it.
 //!
 //! While the XR session has no focus (a system menu, Guardian) no tick runs; those frames are
-//! counted on their own. There is no game world yet (M1b wires `game_core::world::World` in): a
-//! tick samples the input and counts. After 10 s of ticks it logs once how the frames went.
+//! counted on their own. A tick samples the input, then steps the game world with it
+//! (`GameWorld`, the `World` child: the core's world and its views) and counts. After 10 s of ticks
+//! it logs once how the frames went.
 
 use game_core::display::{refreshes_between, tick_length_us, DisplaySteps};
 use godot::classes::{Engine, INode3D, Node3D, Os};
 use godot::prelude::*;
 
+use crate::game_world::GameWorld;
 use crate::player_rig::PlayerRig;
 
 /// The node name of the rig under the root.
 const RIG_NAME: &str = "PlayerRig";
+/// The node name of the game world under the root.
+const WORLD_NAME: &str = "World";
 /// The command-line argument (after `--`) that starts the rig on its built-in sway.
 const DEMO_ARG: &str = "--demo-poses";
 /// Ticks of real time (µs) after which the one-off frame summary is logged.
@@ -34,6 +38,7 @@ const SUMMARY_AFTER_US: u64 = 10_000_000;
 struct GameRoot {
     base: Base<Node3D>,
     rig: Option<Gd<PlayerRig>>,
+    world: Option<Gd<GameWorld>>,
     /// Ticks run since the scene started.
     ticks: u64,
     /// The last tick's length (µs).
@@ -62,6 +67,7 @@ impl INode3D for GameRoot {
         Self {
             base,
             rig: None,
+            world: None,
             ticks: 0,
             last_tick_us: 0,
             ticked_us: 0,
@@ -79,10 +85,14 @@ impl INode3D for GameRoot {
 
     fn ready(&mut self) {
         self.rig = self.base().try_get_node_as::<PlayerRig>(RIG_NAME);
+        self.world = self.base().try_get_node_as::<GameWorld>(WORLD_NAME);
         let Some(rig) = self.rig.as_mut() else {
             godot_error!("GameRoot: no {RIG_NAME} child");
             return;
         };
+        if let Some(world) = self.world.as_mut() {
+            world.bind_mut().attach_rig(rig.clone());
+        }
         // The smoke run (make smoke) plays the built-in sway rather than an idle flat rig.
         let demo = GString::from(DEMO_ARG);
         if Os::singleton().get_cmdline_user_args().contains(&demo) {
@@ -133,6 +143,12 @@ impl GameRoot {
             .map_or_else(VarDictionary::new, |rig| rig.bind().snapshot())
     }
 
+    /// The game world, or null without one.
+    #[func]
+    fn world(&self) -> Option<Gd<GameWorld>> {
+        self.world.clone()
+    }
+
     /// The player rig, or null without one.
     #[func]
     fn rig(&self) -> Option<Gd<PlayerRig>> {
@@ -147,7 +163,7 @@ impl GameRoot {
 }
 
 impl GameRoot {
-    /// One tick: the rig samples the input. Runs once per frame, unless the XR session has no
+    /// One tick: the rig samples the input and the world steps with it. Runs once per frame, unless the XR session has no
     /// focus.
     fn tick(&mut self) {
         let Some(rig) = self.rig.as_mut() else {
@@ -166,8 +182,11 @@ impl GameRoot {
             period_us,
             refreshes_between(self.last_display_ns, display_ns, period_ns),
         );
-        rig.tick(tick_us);
+        let snapshot = *rig.tick(tick_us);
         drop(rig);
+        if let Some(world) = self.world.as_mut() {
+            world.bind_mut().tick(&snapshot, tick_us);
+        }
         self.last_display_ns = display_ns;
         let frame = Engine::singleton().get_process_frames();
         if self.ticks == 0 {

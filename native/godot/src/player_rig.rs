@@ -268,7 +268,7 @@ impl PlayerRig {
 
     /// Whether the headset drives the rig (OpenXR initialized and runs the viewport).
     #[func]
-    fn uses_xr(&self) -> bool {
+    pub(crate) fn uses_xr(&self) -> bool {
         self.xr.is_some()
     }
 
@@ -460,6 +460,34 @@ impl PlayerRig {
         &self.snapshot
     }
 
+    /// Shows poses that did not come from the rig's own source (the bot playing): the hands at
+    /// `hands` (left, right) and, without a headset, the camera at `head`. The next tick's own
+    /// snapshot moves them back.
+    pub(crate) fn show_poses(&mut self, head: Transform3D, hands: [Transform3D; 2]) {
+        if self.xr.is_none() {
+            if let Some(camera) = self.camera.as_mut() {
+                camera.set_transform(head);
+            }
+        }
+        for (node, transform) in self.hands.iter_mut().zip(hands) {
+            if let Some(node) = node.as_mut() {
+                node.set_transform(transform);
+            }
+        }
+    }
+
+    /// The node that follows a hand (by `input::LEFT` or `RIGHT`), once the rig is ready.
+    pub(crate) fn hand_node(&self, side: usize) -> Option<Gd<Node3D>> {
+        self.hands.get(side).cloned().flatten()
+    }
+
+    /// The camera's transform in the rig's space (the headset's, or the flat rig's head).
+    pub(crate) fn camera_transform(&self) -> Transform3D {
+        self.camera
+            .as_ref()
+            .map_or(Transform3D::IDENTITY, |camera| camera.get_transform())
+    }
+
     /// The tick's flat controls: a test's, or the mouse and keyboard's (flat.rs's bindings).
     fn flat_controls(&mut self) -> FlatControls {
         if let Some(controls) = self.flat_override {
@@ -576,6 +604,7 @@ fn demo_snapshot(t: f32) -> InputSnapshot {
         HandInput {
             tracked: true,
             transform: Transform3D::new(Basis::IDENTITY, at),
+            aim: None,
             trigger: if pulled { 1.0 } else { 0.0 },
             trigger_pressed: pulled,
             grip: 0.0,
@@ -600,6 +629,8 @@ struct XrInput {
     /// The controller pose a hand is read by: Godot names a tracker's poses after the action
     /// map's pose actions (`grip_pose`).
     grip_pose: StringName,
+    /// The pose the hand points by (`aim_pose`): its basis is the hand frame's (a gun's barrel).
+    aim_pose: StringName,
     trigger: StringName,
     trigger_click: StringName,
     grip: StringName,
@@ -619,6 +650,7 @@ impl XrInput {
                 StringName::from("right_hand"),
             ],
             grip_pose: StringName::from("grip_pose"),
+            aim_pose: StringName::from("aim_pose"),
             trigger: StringName::from("trigger"),
             trigger_click: StringName::from("trigger_click"),
             grip: StringName::from("grip"),
@@ -673,6 +705,14 @@ impl XrInput {
             {
                 hand.tracked = true;
                 hand.transform = pose.get_adjusted_transform();
+                // Without aim data this frame the hand keeps its last aim, so a held gun doesn't
+                // snap to the grip pose's basis.
+                if let Some(aim) = tracker
+                    .get_pose(&self.aim_pose)
+                    .filter(|aim| aim.get_has_tracking_data())
+                {
+                    hand.aim = Some(aim.get_adjusted_transform().basis);
+                }
                 if !self.hands_seen[side] {
                     self.hands_seen[side] = true;
                     godot_print!(

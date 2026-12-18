@@ -1,0 +1,865 @@
+//! `GameWorld`: the bridge between the scene and the core's world. It owns the
+//! `game_core::world::World` (the arena, `LevelDesc::arena()`, with the tunables resource's
+//! values), builds every view of it at load, and steps it once per tick for `GameRoot`:
+//!
+//! 1. **Input.** The rig's snapshot becomes the core's `TickInput` (`convert::snapshot_input`:
+//!    millimetres, the eyes and the neck pivot from the head, each hand's grip position and aim
+//!    directions, its buttons), or, with the bot on (`--bot`, `set_bot()`), `game_core::bot`'s
+//!    input from the world as it stands (the tick's real length kept).
+//! 2. **Step.** One `World::step` into an event buffer made once and reused.
+//! 3. **Events** go to the views (muzzle flashes, a restart) and to haptics (one pulse a hand a
+//!    tick at most, see `haptics.rs`).
+//! 4. **Views** sync from the core's state: the bullets in one MultiMesh upload, the props and
+//!    enemies by transform (only those that moved), the start object and the room's tint when the
+//!    phase changes, the wrist gauge's uniform when the scale changes.
+//!
+//! One bridge call a tick (`GameWorld::tick`, from `GameRoot`'s `_process`), no GDScript, no node
+//! created or freed and nothing allocated after load (docs/plan.md *Frame rate*).
+//!
+//! **A tick of zero** (the display time did not move: `game_core::display::tick_length_us`) steps
+//! nothing: the world isn't called, so the poses sampled in it are never read as a period's
+//! movement; the next tick's poses are measured over that tick's real length, which covers the
+//! skipped frame (the display time it measures from is the same).
+//!
+//! **Restart in place** (docs/plan.md *Architecture*): Won and Dead freeze the world; grabbing
+//! the start object again restarts it inside `World::step` (`Restarted`), and `restart_level()`
+//! calls `World::restart()` directly. Either way the same world, views and rig carry on: no scene
+//! reload, no node made.
+//!
+//! **Warming** (docs/plan.md *Frame rate*: warm everything before the start object appears): in
+//! the first [`WARM_FRAMES`] frames (all but the last) every view (every prop and enemy mesh, a bullet, the flashes,
+//! the start object) is drawn tiny just in front of the camera, so each material and mesh is
+//! compiled and uploaded during loading; the world doesn't step meanwhile.
+
+// godot-rust's `#[export]` generates `pub` accessors on this crate-private class.
+#![allow(unreachable_pub)]
+
+use std::time::Instant;
+
+use game_core::bot::Bot;
+use game_core::enemy::EnemyState;
+use game_core::level::LevelDesc;
+use game_core::prop::{Hand, PropState};
+use game_core::world::{Event, Phase, World};
+use godot::classes::{
+    INode3D, MeshInstance3D, MultiMeshInstance3D, Node3D, Os, StandardMaterial3D,
+};
+use godot::prelude::*;
+
+use crate::bullet_field::BulletField;
+use crate::convert::{frame_basis, metres, snapshot_input, unit};
+use crate::effects::{start_object, Flashes, Gauge};
+use crate::enemy_views::EnemyViews;
+use crate::haptics::{Haptics, PulseKind};
+use crate::input::{InputSnapshot, LEFT};
+use crate::look;
+use crate::player_rig::PlayerRig;
+use crate::prop_views::PropViews;
+use crate::room;
+use crate::tunables::GameTunables;
+
+/// The command-line argument (after `--`) that hands the player's input to the bot.
+const BOT_ARG: &str = "--bot";
+/// Frames at the start that draw every view once, before the world steps.
+pub(crate) const WARM_FRAMES: u32 = 3;
+/// An enemy bullet this close to the eyes (mm) is a near miss: a faint pulse.
+const NEAR_MISS_MM: i32 = 300;
+/// Where the warm-up draws everything: this far ahead of the camera (m), this small.
+const WARM_AHEAD: f32 = 0.6;
+const WARM_SCALE: f32 = 0.001;
+/// The bridge cost histogram: buckets of this many µs, the last one open-ended.
+const COST_BUCKET_US: u32 = 5;
+const COST_BUCKETS: usize = 200;
+
+/// Event kinds, for counting (`event_count`).
+const EVENT_NAMES: [&str; 28] = [
+    "TurretFired",
+    "BulletRefused",
+    "BulletHitWall",
+    "PlayerHit",
+    "BulletBlocked",
+    "TargetShot",
+    "TargetHitByProp",
+    "TargetPunched",
+    "TargetDestroyed",
+    "Grabbed",
+    "Caught",
+    "Threw",
+    "Dropped",
+    "GunFired",
+    "GunClicked",
+    "PropBounced",
+    "PropLanded",
+    "LevelStarted",
+    "Restarted",
+    "EnemySpawned",
+    "EnemyAiming",
+    "EnemyFired",
+    "EnemyDisarmed",
+    "EnemyWindup",
+    "EnemyStruck",
+    "EnemyKilled",
+    "PlayerKilled",
+    "WaveCleared",
+];
+/// `LevelWon` is counted apart (the array above is full).
+const WON_NAME: &str = "LevelWon";
+
+fn event_index(e: &Event) -> usize {
+    match e {
+        Event::TurretFired { .. } => 0,
+        Event::BulletRefused => 1,
+        Event::BulletHitWall { .. } => 2,
+        Event::PlayerHit { .. } => 3,
+        Event::BulletBlocked { .. } => 4,
+        Event::TargetShot { .. } => 5,
+        Event::TargetHitByProp { .. } => 6,
+        Event::TargetPunched { .. } => 7,
+        Event::TargetDestroyed { .. } => 8,
+        Event::Grabbed { .. } => 9,
+        Event::Caught { .. } => 10,
+        Event::Threw { .. } => 11,
+        Event::Dropped { .. } => 12,
+        Event::GunFired { .. } => 13,
+        Event::GunClicked { .. } => 14,
+        Event::PropBounced { .. } => 15,
+        Event::PropLanded { .. } => 16,
+        Event::LevelStarted => 17,
+        Event::Restarted => 18,
+        Event::EnemySpawned { .. } => 19,
+        Event::EnemyAiming { .. } => 20,
+        Event::EnemyFired { .. } => 21,
+        Event::EnemyDisarmed { .. } => 22,
+        Event::EnemyWindup { .. } => 23,
+        Event::EnemyStruck { .. } => 24,
+        Event::EnemyKilled(_) => 25,
+        Event::PlayerKilled { .. } => 26,
+        Event::WaveCleared { .. } => 27,
+        Event::LevelWon => EVENT_NAMES.len(),
+    }
+}
+
+fn phase_name(phase: Phase) -> &'static str {
+    match phase {
+        Phase::Start => "start",
+        Phase::Playing => "playing",
+        Phase::Won => "won",
+        Phase::Dead => "dead",
+    }
+}
+
+/// Every view of the world, made at load.
+#[derive(Debug)]
+struct Views {
+    room: Gd<MeshInstance3D>,
+    room_material: Gd<StandardMaterial3D>,
+    bullets: BulletField,
+    props: PropViews,
+    enemies: EnemyViews,
+    flashes: Flashes,
+    start: Gd<MeshInstance3D>,
+    start_shown: bool,
+    /// The lit material the props, enemies and gauge backing share.
+    lit: Gd<StandardMaterial3D>,
+}
+
+/// What the bridge's ticks cost (µs of wall-clock time: input, step, events and views).
+#[derive(Debug)]
+struct Cost {
+    last_us: u32,
+    max_us: u32,
+    sum_us: u64,
+    ticks: u64,
+    histogram: [u32; COST_BUCKETS],
+    /// The most bullets alive in a measured tick, and the cost of the costliest tick with at
+    /// least half that many.
+    most_bullets: usize,
+}
+
+impl Cost {
+    fn new() -> Self {
+        Self {
+            last_us: 0,
+            max_us: 0,
+            sum_us: 0,
+            ticks: 0,
+            histogram: [0; COST_BUCKETS],
+            most_bullets: 0,
+        }
+    }
+
+    fn record(&mut self, us: u32, bullets: usize) {
+        self.last_us = us;
+        self.max_us = self.max_us.max(us);
+        self.sum_us += u64::from(us);
+        self.ticks += 1;
+        let bucket = usize::try_from(us / COST_BUCKET_US).unwrap_or(usize::MAX);
+        self.histogram[bucket.min(COST_BUCKETS - 1)] += 1;
+        self.most_bullets = self.most_bullets.max(bullets);
+    }
+
+    /// The cost (µs, bucket's upper edge) that `part` (0 to 1) of the ticks stay under.
+    fn quantile(&self, part: f64) -> u32 {
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let wanted = (self.ticks as f64 * part).ceil() as u64;
+        let mut seen = 0;
+        for (i, n) in self.histogram.iter().enumerate() {
+            seen += u64::from(*n);
+            if seen >= wanted {
+                return (u32::try_from(i).unwrap_or(u32::MAX) + 1) * COST_BUCKET_US;
+            }
+        }
+        self.max_us
+    }
+}
+
+/// Not `Debug`: the world is large and the views hold nodes.
+#[derive(GodotClass)]
+#[class(base = Node3D)]
+pub(crate) struct GameWorld {
+    base: Base<Node3D>,
+    /// The core's constants (`res://tunables.tres`); the core's defaults without one.
+    #[export]
+    tunables: Option<Gd<GameTunables>>,
+    world: Option<World>,
+    events: Vec<Event>,
+    views: Option<Views>,
+    rig: Option<Gd<PlayerRig>>,
+    gauge: Option<Gauge>,
+    bot: Option<Bot>,
+    haptics: Haptics,
+    shown_phase: Option<Phase>,
+    warm_left: u32,
+    /// Real µs the world has been stepped (for haptics' rate limit).
+    real_us: i64,
+    /// World steps run.
+    steps: u64,
+    counts: [u64; EVENT_NAMES.len() + 1],
+    cost: Cost,
+}
+
+#[godot_api]
+impl INode3D for GameWorld {
+    fn init(base: Base<Node3D>) -> Self {
+        Self {
+            base,
+            tunables: None,
+            world: None,
+            events: World::new_event_buffer(),
+            views: None,
+            rig: None,
+            gauge: None,
+            bot: None,
+            haptics: Haptics::new(),
+            shown_phase: None,
+            warm_left: WARM_FRAMES,
+            real_us: 0,
+            steps: 0,
+            counts: [0; EVENT_NAMES.len() + 1],
+            cost: Cost::new(),
+        }
+    }
+
+    fn ready(&mut self) {
+        let tunables = self
+            .tunables
+            .as_ref()
+            .map_or_else(Default::default, |t| t.bind().to_core());
+        let world = World::new(LevelDesc::arena(), tunables);
+        self.build_views(&world);
+        self.world = Some(world);
+        let bot = GString::from(BOT_ARG);
+        if Os::singleton().get_cmdline_user_args().contains(&bot) {
+            self.set_bot(true);
+            godot_print!("game_godot: {BOT_ARG}: the bot plays the level");
+        }
+    }
+}
+
+#[godot_api]
+impl GameWorld {
+    /// Hands the player's input to the bot (`game_core::bot`), or back to the rig.
+    #[func]
+    fn set_bot(&mut self, on: bool) {
+        self.bot = match (on, self.world.as_ref()) {
+            (true, Some(world)) => Some(Bot::new(world.level())),
+            _ => None,
+        };
+    }
+
+    #[func]
+    fn uses_bot(&self) -> bool {
+        self.bot.is_some()
+    }
+
+    /// Whether the views are still being warmed (the world doesn't step yet).
+    #[func]
+    fn warming(&self) -> bool {
+        self.warm_left > 0
+    }
+
+    /// Restarts the level in place (`World::restart`): back to Start, the same nodes.
+    #[func]
+    fn restart_level(&mut self) {
+        if let Some(world) = self.world.as_mut() {
+            world.restart();
+        }
+        if self.bot.is_some() {
+            self.set_bot(true);
+        }
+        self.on_restart();
+        self.sync_views();
+    }
+
+    /// "start", "playing", "won" or "dead".
+    #[func]
+    fn phase(&self) -> GString {
+        GString::from(
+            self.world
+                .as_ref()
+                .map_or("start", |w| phase_name(w.phase())),
+        )
+    }
+
+    /// World steps run so far.
+    #[func]
+    fn step_count(&self) -> i64 {
+        i64::try_from(self.steps).unwrap_or(i64::MAX)
+    }
+
+    /// World time (µs).
+    #[func]
+    fn world_usec(&self) -> i64 {
+        self.world.as_ref().map_or(0, World::now_us)
+    }
+
+    /// The world's time scale (0 to 1).
+    #[func]
+    fn time_scale(&self) -> f64 {
+        self.world
+            .as_ref()
+            .map_or(1.0, |w| f64::from(w.clock().model().scale()) / 1e6)
+    }
+
+    /// How many events of `name` (an `Event` variant's name, e.g. "GunFired") were seen so far.
+    #[func]
+    fn event_count(&self, name: GString) -> i64 {
+        let name = name.to_string();
+        let i = if name == WON_NAME {
+            Some(EVENT_NAMES.len())
+        } else {
+            EVENT_NAMES.iter().position(|n| *n == name)
+        };
+        i.map_or(-1, |i| i64::try_from(self.counts[i]).unwrap_or(i64::MAX))
+    }
+
+    #[func]
+    fn live_bullets(&self) -> i64 {
+        self.world
+            .as_ref()
+            .map_or(0, |w| i64::try_from(w.live_bullets()).unwrap_or(0))
+    }
+
+    /// The bullets' MultiMesh node.
+    #[func]
+    fn bullet_field(&self) -> Option<Gd<MultiMeshInstance3D>> {
+        self.views.as_ref().map(|v| v.bullets.node())
+    }
+
+    /// The room's mesh node.
+    #[func]
+    fn room(&self) -> Option<Gd<MeshInstance3D>> {
+        self.views.as_ref().map(|v| v.room.clone())
+    }
+
+    /// The room's tint (its material's albedo).
+    #[func]
+    fn room_tint(&self) -> Color {
+        self.views
+            .as_ref()
+            .map_or(look::TINT_NONE, |v| v.room_material.get_albedo())
+    }
+
+    /// The level's box count and doorway count (what the room is built from).
+    #[func]
+    fn level_counts(&self) -> VarDictionary {
+        let (boxes, doorways) = self.world.as_ref().map_or((0, 0), |w| {
+            (w.level().boxes.len(), w.level().doorways.len())
+        });
+        vdict! {
+            "boxes" => i64::try_from(boxes).unwrap_or(0),
+            "doorways" => i64::try_from(doorways).unwrap_or(0),
+        }
+    }
+
+    /// How many props the world has (and views).
+    #[func]
+    fn prop_count(&self) -> i64 {
+        self.world
+            .as_ref()
+            .map_or(0, |w| i64::try_from(w.props().len()).unwrap_or(0))
+    }
+
+    /// Prop `i`'s view node.
+    #[func]
+    fn prop_view(&self, i: i64) -> Option<Gd<MeshInstance3D>> {
+        let i = usize::try_from(i).ok()?;
+        self.views.as_ref()?.props.node(i)
+    }
+
+    /// Prop `i`: {kind, state ("resting", "held_left", "held_right", "thrown", "falling",
+    /// "carried"), position (m), shots_left}. Allocates: for tests.
+    #[func]
+    fn prop_info(&self, i: i64) -> VarDictionary {
+        let Some(p) = usize::try_from(i)
+            .ok()
+            .and_then(|i| self.world.as_ref()?.props().get(i).copied())
+        else {
+            return VarDictionary::new();
+        };
+        let state = match p.state {
+            PropState::Resting => "resting",
+            PropState::Held {
+                hand: Hand::Left, ..
+            } => "held_left",
+            PropState::Held {
+                hand: Hand::Right, ..
+            } => "held_right",
+            PropState::Thrown(_) => "thrown",
+            PropState::Falling(_) => "falling",
+            PropState::Carried { .. } => "carried",
+        };
+        vdict! {
+            "kind" => format!("{:?}", p.kind).to_lowercase(),
+            "state" => state,
+            "position" => metres(p.pos),
+            "shots_left" => i64::from(p.gun.shots_left),
+        }
+    }
+
+    /// How many enemies the level has.
+    #[func]
+    fn enemy_count(&self) -> i64 {
+        self.world
+            .as_ref()
+            .map_or(0, |w| i64::try_from(w.enemies().len()).unwrap_or(0))
+    }
+
+    /// Enemy `i`: {state ("waiting", "entering", "advancing", "aiming", "firing", "charging",
+    /// "winding_up", "dead"), feet (m), head (m)}. Allocates: for tests.
+    #[func]
+    fn enemy_info(&self, i: i64) -> VarDictionary {
+        let Some(world) = self.world.as_ref() else {
+            return VarDictionary::new();
+        };
+        let Some(e) = usize::try_from(i).ok().and_then(|i| world.enemies().get(i)) else {
+            return VarDictionary::new();
+        };
+        let state = match e.state {
+            EnemyState::Waiting => "waiting",
+            EnemyState::Entering => "entering",
+            EnemyState::Advancing => "advancing",
+            EnemyState::Aiming { .. } => "aiming",
+            EnemyState::Firing { .. } => "firing",
+            EnemyState::Charging => "charging",
+            EnemyState::WindingUp { .. } => "winding_up",
+            EnemyState::Dead => "dead",
+        };
+        let t = &world.tunables().enemies;
+        vdict! {
+            "state" => state,
+            "feet" => metres(e.pos),
+            "head" => metres(e.pos + game_core::fixed::Vec3::new(0, t.head_height_mm, 0)),
+        }
+    }
+
+    /// How many enemy views are shown.
+    #[func]
+    fn enemies_shown(&self) -> i64 {
+        self.views
+            .as_ref()
+            .map_or(0, |v| i64::try_from(v.enemies.shown_count()).unwrap_or(0))
+    }
+
+    /// The start object's node.
+    #[func]
+    fn start_object_view(&self) -> Option<Gd<MeshInstance3D>> {
+        self.views.as_ref().map(|v| v.start.clone())
+    }
+
+    /// Flashes shown so far and up now: {shown, up}.
+    #[func]
+    fn flash_counts(&self) -> VarDictionary {
+        let (shown, up) = self
+            .views
+            .as_ref()
+            .map_or((0, 0), |v| (v.flashes.shown, v.flashes.up()));
+        vdict! {
+            "shown" => i64::try_from(shown).unwrap_or(0),
+            "up" => i64::try_from(up).unwrap_or(0),
+        }
+    }
+
+    /// The haptic pulses sent (the last 64): [{hand ("left"/"right"), kind, at_usec}], and the
+    /// total in `haptic_total()`. Allocates: for tests.
+    #[func]
+    fn haptic_log(&self) -> Array<VarDictionary> {
+        self.haptics
+            .log()
+            .map(|p| {
+                vdict! {
+                    "hand" => if p.hand == LEFT { "left" } else { "right" },
+                    "kind" => p.kind.name(),
+                    "at_usec" => p.at_us,
+                }
+            })
+            .collect()
+    }
+
+    /// Asks for a pulse of `kind` (a `haptics::PulseKind` name: "grab", "fire", "near_miss", ...)
+    /// on `hand` (0 left, 1 right) with this tick's: a seam for tests and tools, through the same
+    /// rate limit as the world's events. Unknown kinds are ignored.
+    #[func]
+    fn want_pulse(&mut self, hand: i64, kind: GString) {
+        let kind = kind.to_string();
+        if let (Ok(hand), Some(kind)) = (usize::try_from(hand), PulseKind::from_name(&kind)) {
+            self.haptics.want(hand, kind);
+        }
+    }
+
+    #[func]
+    fn haptic_total(&self) -> i64 {
+        i64::try_from(self.haptics.sent).unwrap_or(i64::MAX)
+    }
+
+    /// The wrist gauge: {visible, fill (0 to 1, -1 before the first)}.
+    #[func]
+    fn gauge_state(&self) -> VarDictionary {
+        let (visible, fill) = self.gauge.as_ref().map_or((false, -1.0), |g| {
+            (g.is_visible(), g.fill().unwrap_or(-1.0))
+        });
+        vdict! { "visible" => visible, "fill" => fill }
+    }
+
+    /// The core's `time.min_scale` as the world has it (a tunables spot check).
+    #[func]
+    fn core_min_scale(&self) -> i64 {
+        self.world
+            .as_ref()
+            .map_or(0, |w| i64::from(w.tunables().time.min_scale))
+    }
+
+    /// The core's own bot run of the arena with the default tunables (`game_core::bot::
+    /// scripted_run`, no Godot in the loop): {phase, ticks, kills, digest}. The bridge driven by
+    /// the bot must match it tick for tick. Allocates: for tests.
+    #[func]
+    fn core_bot_run(max_ticks: i64) -> VarDictionary {
+        let max = u32::try_from(max_ticks).unwrap_or(0);
+        let r = game_core::bot::scripted_run(LevelDesc::arena(), Default::default(), max);
+        vdict! {
+            "phase" => phase_name(r.phase),
+            "ticks" => i64::from(r.ticks),
+            "kills" => i64::from(r.kills),
+            "digest" => i64::from_ne_bytes(r.digest.to_ne_bytes()),
+        }
+    }
+
+    /// The world's digest (`World::digest`), for replay checks.
+    #[func]
+    fn digest(&self) -> i64 {
+        self.world
+            .as_ref()
+            .map_or(0, |w| i64::from_ne_bytes(w.digest().to_ne_bytes()))
+    }
+
+    /// What the bridge's ticks cost so far (µs, wall clock): {ticks, last, mean, p50, p99, max,
+    /// most_bullets}, and the bullet buffer's uploads and moves (a move is a copy on write).
+    #[func]
+    fn bridge_cost(&self) -> VarDictionary {
+        let c = &self.cost;
+        #[allow(clippy::cast_precision_loss)]
+        let mean = if c.ticks > 0 {
+            c.sum_us as f64 / c.ticks as f64
+        } else {
+            0.0
+        };
+        let (uploads, moves) = self
+            .views
+            .as_ref()
+            .map_or((0, 0), |v| v.bullets.upload_stats());
+        let n = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+        vdict! {
+            "ticks" => n(c.ticks),
+            "last" => i64::from(c.last_us),
+            "mean" => mean,
+            "p50" => i64::from(c.quantile(0.5)),
+            "p99" => i64::from(c.quantile(0.99)),
+            "max" => i64::from(c.max_us),
+            "most_bullets" => n(u64::try_from(c.most_bullets).unwrap_or(0)),
+            "uploads" => n(uploads),
+            "buffer_moves" => n(moves),
+        }
+    }
+}
+
+impl GameWorld {
+    /// Builds the room and every view under this node. Load time only.
+    fn build_views(&mut self, world: &World) {
+        let lit = look::lit();
+        let glow = look::glow();
+        let (room, room_material) = room::build(world.level());
+        let mut base = self.to_gd().upcast::<Node3D>();
+        base.add_child(&room);
+        let level = world.level();
+        let (lo, hi) = level
+            .boxes
+            .iter()
+            .fold((Vector3::ZERO, Vector3::ZERO), |(lo, hi), b| {
+                (lo.coord_min(metres(b.min)), hi.coord_max(metres(b.max)))
+            });
+        let bullets = BulletField::new(Aabb::new(lo, hi - lo));
+        base.add_child(&bullets.node());
+        let mut group = |name: &str| {
+            let mut node = Node3D::new_alloc();
+            node.set_name(name);
+            base.add_child(&node);
+            node
+        };
+        let mut prop_root = group("Props");
+        let mut enemy_root = group("Enemies");
+        let mut flash_root = group("Flashes");
+        let props = PropViews::new(world, &mut prop_root, &lit);
+        let enemies = EnemyViews::new(world, &mut enemy_root, &lit);
+        let flashes = Flashes::new(&mut flash_root, &glow);
+        #[allow(clippy::cast_precision_loss)] // Millimetres.
+        let radius = world.tunables().flow.start_radius_mm as f32 / 1_000.0;
+        let mut start = start_object(radius, &glow);
+        if let Some(at) = level.start {
+            start.set_position(metres(at));
+        }
+        base.add_child(&start);
+        self.views = Some(Views {
+            room,
+            room_material,
+            bullets,
+            props,
+            enemies,
+            flashes,
+            start,
+            start_shown: false,
+            lit,
+        });
+    }
+
+    /// Takes the rig: the bot shows its poses on it, the gauge goes on its left hand, and on the
+    /// headset haptics go to its controllers. `GameRoot` calls this once it is ready.
+    pub(crate) fn attach_rig(&mut self, rig: Gd<PlayerRig>) {
+        let lit = self.views.as_ref().map(|v| v.lit.clone());
+        if let (Some(mut hand), Some(lit)) = (rig.bind().hand_node(LEFT), lit) {
+            let mut gauge = Gauge::new(&mut hand, &lit);
+            let shown = self
+                .tunables
+                .as_ref()
+                .is_none_or(|t| t.bind().shows_scale_gauge());
+            gauge.set_visible(shown);
+            self.gauge = Some(gauge);
+        }
+        if rig.bind().uses_xr() {
+            if let Some(interface) = crate::xr::openxr() {
+                self.haptics.use_xr(interface.upcast());
+            }
+        }
+        self.rig = Some(rig);
+    }
+
+    /// One tick of `tick_us` real µs with the rig's `snapshot` (see the module docs).
+    pub(crate) fn tick(&mut self, snapshot: &InputSnapshot, tick_us: u32) {
+        if tick_us == 0 {
+            return;
+        }
+        if self.warm_left > 0 {
+            self.warm_left -= 1;
+            self.warm(self.warm_left > 0);
+            if self.warm_left == 0 {
+                // Show the world as it stands (the start object, the gauge) before it steps.
+                self.sync_views();
+            }
+            return;
+        }
+        let started = Instant::now();
+        let Some(world) = self.world.as_mut() else {
+            return;
+        };
+        let input = match self.bot.as_mut() {
+            Some(bot) => game_core::world::TickInput {
+                tick_us,
+                ..bot.input(world)
+            },
+            None => snapshot_input(snapshot, tick_us),
+        };
+        world.step(&input, &mut self.events);
+        self.real_us += i64::from(tick_us);
+        self.steps += 1;
+        self.route_events();
+        self.sync_views();
+        self.haptics.flush(self.real_us);
+        let bullets = self.world.as_ref().map_or(0, World::live_bullets);
+        let us = u32::try_from(started.elapsed().as_micros()).unwrap_or(u32::MAX);
+        self.cost.record(us, bullets);
+        if self.bot.is_some() {
+            self.show_bot();
+        }
+    }
+
+    /// Sends this tick's events to the views and haptics, and counts them.
+    fn route_events(&mut self) {
+        let (Some(world), Some(views)) = (self.world.as_ref(), self.views.as_mut()) else {
+            return;
+        };
+        for e in &self.events {
+            self.counts[event_index(e)] += 1;
+            let h = &mut self.haptics;
+            match *e {
+                Event::Grabbed { hand, .. } | Event::Caught { hand, .. } => {
+                    h.want(hand.index(), PulseKind::Grab);
+                }
+                Event::GunFired { hand, prop } => {
+                    h.want(hand.index(), PulseKind::Fire);
+                    if let Some(gun) = world.props().get(prop).and_then(|p| p.kind.gun()) {
+                        let frame = world.hand(hand).frame;
+                        let stats = world.tunables().guns.stats(gun);
+                        let at = game_core::weapon::muzzle(stats, &frame);
+                        views.flashes.fire(metres(at), unit(frame.forward));
+                    }
+                }
+                Event::GunClicked { hand, .. } => h.want(hand.index(), PulseKind::Click),
+                Event::Threw { hand, .. } => h.want(hand.index(), PulseKind::Throw),
+                Event::BulletBlocked { hand, .. } => h.want(hand.index(), PulseKind::Block),
+                Event::TargetPunched { hand, .. } => h.want(hand.index(), PulseKind::Punch),
+                Event::EnemyFired { enemy, .. } => {
+                    if let Some(e) = world.enemies().get(enemy) {
+                        let t = &world.tunables().enemies;
+                        let muzzle = e.muzzle(t);
+                        let aim = e.aim_point(world.eyes(), t);
+                        let toward = unit(aim - muzzle);
+                        let forward = if toward == Vector3::ZERO {
+                            unit(e.facing)
+                        } else {
+                            toward
+                        };
+                        views.flashes.fire(metres(muzzle), forward);
+                    }
+                }
+                Event::LevelStarted => h.want_both(PulseKind::Start),
+                Event::PlayerKilled { .. } => h.want_both(PulseKind::Death),
+                // First in its tick: what the old run left (flashes, pulses asked for) goes
+                // before the new run's events (LevelStarted's pulse) are routed.
+                Event::Restarted => {
+                    views.flashes.clear();
+                    h.reset();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// After `restart_level()`: nothing left over from the last run is shown (a restart by grab
+    /// does the same as it routes `Restarted`).
+    fn on_restart(&mut self) {
+        if let Some(views) = self.views.as_mut() {
+            views.flashes.clear();
+        }
+        self.haptics.reset();
+    }
+
+    /// Moves every view to the world's state.
+    fn sync_views(&mut self) {
+        let (Some(world), Some(views)) = (self.world.as_ref(), self.views.as_mut()) else {
+            return;
+        };
+        views.flashes.tick();
+        let near = views
+            .bullets
+            .sync(world.bullets(), world.eyes(), NEAR_MISS_MM);
+        if near > 0 {
+            self.haptics.want_both(PulseKind::NearMiss);
+        }
+        views.props.sync(world);
+        views.enemies.sync(world);
+        let phase = world.phase();
+        if self.shown_phase != Some(phase) {
+            self.shown_phase = Some(phase);
+            let tint = match phase {
+                Phase::Won => look::TINT_WON,
+                Phase::Dead => look::TINT_DEAD,
+                Phase::Start | Phase::Playing => look::TINT_NONE,
+            };
+            views.room_material.set_albedo(tint);
+            let show = world.start_object().is_some();
+            if views.start_shown != show {
+                views.start_shown = show;
+                views.start.set_visible(show);
+            }
+        }
+        if let Some(gauge) = self.gauge.as_mut() {
+            #[allow(clippy::cast_precision_loss)] // Parts per million.
+            gauge.show(world.clock().model().scale() as f32 / 1e6);
+        }
+    }
+
+    /// The bot's poses on the rig: the camera at its eyes looking ahead, the gloves at its hands.
+    fn show_bot(&mut self) {
+        let (Some(world), Some(rig)) = (self.world.as_ref(), self.rig.as_mut()) else {
+            return;
+        };
+        let hand = |h: Hand| {
+            let frame = world.hand(h).frame;
+            Transform3D::new(frame_basis(&frame), metres(frame.pos))
+        };
+        let head = Transform3D::new(Basis::IDENTITY, metres(world.eyes()));
+        rig.bind_mut()
+            .show_poses(head, [hand(Hand::Left), hand(Hand::Right)]);
+    }
+
+    /// Draws every view tiny in front of the camera (`on`), or puts them back (`!on`): see the
+    /// module docs.
+    fn warm(&mut self, on: bool) {
+        let camera = self
+            .rig
+            .as_ref()
+            .map_or(Transform3D::IDENTITY, |rig| rig.bind().camera_transform());
+        let at = camera
+            * Transform3D::new(
+                Basis::from_scale(Vector3::splat(WARM_SCALE)),
+                Vector3::new(0.0, 0.0, -WARM_AHEAD),
+            );
+        let Some(views) = self.views.as_mut() else {
+            return;
+        };
+        let at = on.then_some(at);
+        views.props.warm(at);
+        views.enemies.warm(at);
+        views.flashes.warm(at);
+        views.bullets.warm(at.map(|t| t.origin));
+        if let Some(t) = at {
+            views.start.set_transform(t);
+        }
+        views.start.set_visible(on);
+        views.start_shown = on;
+        if !on {
+            if let Some(start) = self.world.as_ref().and_then(|w| w.level().start) {
+                views
+                    .start
+                    .set_transform(Transform3D::new(Basis::IDENTITY, metres(start)));
+            }
+            // The next sync shows what the world has.
+            self.shown_phase = None;
+            views.start_shown = false;
+            views.start.set_visible(false);
+        }
+    }
+}

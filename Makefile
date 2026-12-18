@@ -16,9 +16,10 @@ GD_FILES = $$(find . -name '*.gd' -not -path './build/*' -not -path './.godot/*'
 rename:
 	@tools/rename.sh "$(NAME)"
 
-## The game on the desktop.
+## The game on the desktop. ARGS go to the game: make run ARGS=--bot (the bot plays the level).
+ARGS ?=
 run: native-lib
-	$(GODOT) --path .
+	$(GODOT) --path . $(if $(ARGS),-- $(ARGS))
 
 ## A Windows x86_64 build from the Mac: build/NAME-windows.zip (tools/export_windows.sh).
 windows: native-lib
@@ -67,9 +68,10 @@ check-warnings: import
 test: native-lib
 	GODOT="$(GODOT)" tools/run_godot.sh tests --script res://tests/run_tests.gd
 
-## Runs the main scene headless for 120 frames, the player rig playing its built-in sway.
+## Runs the main scene headless for 120 frames, the player rig playing its built-in sway and the bot
+## playing the level (the world steps with the bot's input).
 smoke: native-lib
-	GODOT="$(GODOT)" tools/run_godot.sh smoke --quit-after 120 -- --demo-poses
+	GODOT="$(GODOT)" tools/run_godot.sh smoke --quit-after 120 -- --demo-poses --bot
 
 ## Saves a screenshot of the main scene to build/screens/ (needs a display).
 screenshots: native-lib

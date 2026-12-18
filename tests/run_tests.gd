@@ -8,6 +8,7 @@ extends SceneTree
 const SUITES: Array = [
 	["game root", "res://tests/suites/game_root_tests.gd"],
 	["player rig", "res://tests/suites/player_rig_tests.gd"],
+	["world", "res://tests/suites/world_tests.gd"],
 ]
 
 

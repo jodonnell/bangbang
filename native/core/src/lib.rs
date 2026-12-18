@@ -13,6 +13,7 @@
 //! - `enemy`: enemies: authored paths in world time, the telegraph, firing, charging, striking.
 //! - `world`: ties it together, one `step` per physics tick, and the level's flow (start, waves,
 //!   win, death, restart).
+//! - `pose`: the bridge's float boundary: headset poses (metres, floats) to a tick's integer input.
 //! - `bot`: a scripted player that plays the level through, for tests and headset soaks.
 
 #[cfg(test)]
@@ -24,6 +25,7 @@ pub mod display;
 pub mod enemy;
 pub mod fixed;
 pub mod level;
+pub mod pose;
 pub mod prop;
 pub mod shape;
 pub mod weapon;

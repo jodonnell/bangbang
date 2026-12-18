@@ -141,6 +141,7 @@ impl FlatRig {
             HandInput {
                 tracked: true,
                 transform: Transform3D::new(view, head * self.hands[side]),
+                aim: None,
                 trigger: value(controls.trigger[side]),
                 trigger_pressed: controls.trigger[side],
                 grip: value(controls.grip[side]),
