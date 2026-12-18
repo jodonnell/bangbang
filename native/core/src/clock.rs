@@ -1,6 +1,6 @@
 //! World time: how fast it runs, from how the player moves.
 //!
-//! Each tick the bridge passes the real tick length and the tracked positions of the head and both
+//! Each tick the bridge passes the real tick length and the tracked positions of the neck and both
 //! hands. [`TimeModel`] turns them into a time scale; [`WorldClock`] advances world time by
 //! `tick × scale` and keeps the running total.
 //!
@@ -11,8 +11,8 @@
 //! scale      = move_toward(scale, target, (1 − min) × tick / (rise or fall time))
 //! ```
 //!
-//! - Only positions are inputs, so turning the head in place barely counts. The bridge should pass
-//!   a point near the neck rather than the eyes, which swing on a ~10 cm arm when the head turns.
+//! - Only positions are inputs, so turning the head in place barely counts. The head's speed is
+//!   read at [`Poses::neck`], not at the eyes, which swing on a ~10 cm arm when the head turns.
 //! - Speed is measured over a short window of real time, not one tick, so a 1 mm quantization flip
 //!   or tracking jitter reads as a tiny speed, and the deadzone can be small.
 //! - Smoothing is a linear approach with a rate set in real time: the scale climbs from `min` to 1
@@ -98,9 +98,18 @@ impl TimeTunables {
 }
 
 /// Tracked positions this tick, in mm, in the play space.
+///
+/// The head is passed as two points, both computed by the bridge from the headset's full pose:
+/// `eyes`, the midpoint between the eyes (the head hitbox, what enemies aim at, the torso's
+/// anchor), and `neck`, the head's pivot (about 80 mm below and 90 mm behind the eyes, in the
+/// head's own frame), whose motion drives the time scale. A fixed world-space offset can't stand
+/// in for either: the neck sits behind the eyes in whatever direction the head faces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Poses {
-    pub head: Vec3,
+    /// The midpoint between the eyes. The time model ignores it.
+    pub eyes: Vec3,
+    /// The head's pivot near the top of the neck: the head's speed for the time model.
+    pub neck: Vec3,
     pub left_hand: Vec3,
     pub right_hand: Vec3,
 }
@@ -242,7 +251,7 @@ impl TimeModel {
             raw.saturating_sub(t.deadzone_mm_s.into()) * u64::from(weight) / 1_000
         };
         let (p, q) = (then.poses, now.poses);
-        let motion = speed(p.head, q.head, t.head_weight_permille)
+        let motion = speed(p.neck, q.neck, t.head_weight_permille)
             .max(speed(p.left_hand, q.left_hand, t.hand_weight_permille))
             .max(speed(p.right_hand, q.right_hand, t.hand_weight_permille));
         let extra = u128::from(motion) * u128::from(SCALE_ONE) / u128::from(t.full_speed_mm_s);
@@ -351,7 +360,8 @@ mod tests {
 
     fn still() -> Poses {
         Poses {
-            head: Vec3::new(0, 1_600, 0),
+            eyes: Vec3::new(0, 1_680, -90),
+            neck: Vec3::new(0, 1_600, 0),
             left_hand: Vec3::new(-250, 1_100, -300),
             right_hand: Vec3::new(250, 1_100, -300),
         }
@@ -364,7 +374,7 @@ mod tests {
     /// Poses with the head moved `dx` mm along x.
     fn head_at(dx: i32) -> Poses {
         let mut p = still();
-        p.head.x += dx;
+        p.neck.x += dx;
         p
     }
 
@@ -409,7 +419,8 @@ mod tests {
         for _ in 0..2_400 {
             let s = still();
             let p = Poses {
-                head: jitter(s.head),
+                eyes: s.eyes,
+                neck: jitter(s.neck),
                 left_hand: jitter(s.left_hand),
                 right_hand: jitter(s.right_hand),
             };
@@ -420,7 +431,7 @@ mod tests {
     #[test]
     fn turning_the_head_in_place_stays_at_min() {
         // Looking around moves the tracked neck point by a millimetre or two at most: a 1.5 mm
-        // circle, once a second.
+        // circle, once a second. The eyes swing round it on a 90 mm arm, and don't count.
         let mut clock = WorldClock::new(TimeTunables::default());
         for i in 0..1_200_u32 {
             let angle = f64::from(i) * f64::from(HZ_120) / 1e6 * std::f64::consts::TAU;
@@ -430,8 +441,14 @@ mod tests {
                 (angle.sin() * 1.5).round() as i32,
             );
             let mut p = still();
-            p.head.x += dx;
-            p.head.z += dz;
+            p.neck.x += dx;
+            p.neck.z += dz;
+            #[allow(clippy::cast_possible_truncation)]
+            let (ex, ez) = (
+                (angle.sin() * 90.0).round() as i32,
+                (-angle.cos() * 90.0).round() as i32,
+            );
+            p.eyes = p.neck + Vec3::new(ex, 80, ez);
             assert_eq!(clock.tick(HZ_120, &p, false).scale, min(), "tick {i}");
         }
     }
@@ -480,7 +497,7 @@ mod tests {
                 t += i64::from(HZ_120);
                 let mut p = still();
                 match which {
-                    0 => p.head.x += moving(speed, t),
+                    0 => p.neck.x += moving(speed, t),
                     1 => p.right_hand.x += moving(speed, t),
                     _ => p.left_hand.z -= moving(speed, t),
                 }

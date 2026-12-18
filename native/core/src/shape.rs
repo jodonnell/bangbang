@@ -59,7 +59,10 @@ impl Aabb {
             && o.min.z <= self.max.z
     }
 
-    fn grown(&self, by: i32) -> Self {
+    /// The same box, `by` mm bigger on every side (square corners): sweeping a ball of radius
+    /// `by` against the box is about sweeping its centre against this.
+    #[must_use]
+    pub fn grown(&self, by: i32) -> Self {
         let d = Vec3::new(by, by, by);
         Self {
             min: self.min - d,
@@ -98,6 +101,44 @@ impl Shape {
                 b,
                 radius: radius + by,
             },
+        }
+    }
+
+    /// How far `p` is from the shape's core (the sphere's centre, the capsule's axis segment), in
+    /// mm, rounded down. `p` is inside the shape when this is at most the radius.
+    #[must_use]
+    pub fn core_distance(&self, p: Vec3) -> i32 {
+        match *self {
+            Self::Sphere { center, .. } => (p - center).length(),
+            Self::Capsule { a, b, .. } => {
+                let (u, m) = (sub(wide(b), wide(a)), sub(wide(p), wide(a)));
+                let (uu, mu) = (dot(u, u), dot(m, u));
+                // Squared distance to the closest point a + u·t, t = mu/uu clamped to [0, 1],
+                // scaled by uu² so it stays an integer.
+                let sq = if uu == 0 || mu <= 0 {
+                    dot(m, m)
+                } else if mu >= uu {
+                    let e = sub(wide(p), wide(b));
+                    dot(e, e)
+                } else {
+                    let off = [
+                        m[0] * uu - u[0] * mu,
+                        m[1] * uu - u[1] * mu,
+                        m[2] * uu - u[2] * mu,
+                    ];
+                    (dot(off, off) / uu) / uu
+                };
+                let d = isqrt_wide(u128::try_from(sq).unwrap_or(0));
+                i32::try_from(d).unwrap_or(i32::MAX)
+            }
+        }
+    }
+
+    /// The radius around the core.
+    #[must_use]
+    pub fn radius(&self) -> i32 {
+        match *self {
+            Self::Sphere { radius, .. } | Self::Capsule { radius, .. } => radius,
         }
     }
 
@@ -399,6 +440,25 @@ mod tests {
             sweep_capsule(v(0, 1_000, -2_000), v(0, 1_000, 2_000), ta, tb, 50),
             None
         );
+    }
+
+    #[test]
+    fn core_distance_to_spheres_and_capsules() {
+        let s = Shape::Sphere {
+            center: v(0, 0, 0),
+            radius: 50,
+        };
+        assert_eq!(s.core_distance(v(30, 40, 0)), 50);
+        assert_eq!(s.radius(), 50);
+        let c = Shape::Capsule {
+            a: v(0, 0, 0),
+            b: v(0, 1_000, 0),
+            radius: 100,
+        };
+        assert_eq!(c.core_distance(v(300, 500, 0)), 300, "beside the axis");
+        assert_eq!(c.core_distance(v(0, -200, 0)), 200, "below the bottom end");
+        assert_eq!(c.core_distance(v(0, 1_300, 400)), 500, "past the top end");
+        assert_eq!(c.core_distance(v(30, 999, -40)), 50);
     }
 
     #[test]

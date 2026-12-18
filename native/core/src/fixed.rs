@@ -24,6 +24,9 @@ pub const MM_PER_M: i32 = 1_000;
 pub const US_PER_S: i64 = 1_000_000;
 /// The largest component magnitude for which every routine here is exact.
 pub const MAX_COORD: i32 = 1 << 30;
+/// The length of a unit direction vector (a hand's forward or up): directions are [`Vec3`]s of
+/// this length, so they keep about four significant digits.
+pub const DIR_ONE: i32 = 1 << 14;
 
 /// Divides and rounds to the nearest integer, halves away from zero. `d` must not be zero.
 #[must_use]
@@ -155,6 +158,19 @@ impl Vec3 {
         Self::new(f(a.x, b.x), f(a.y, b.y), f(a.z, b.z))
     }
 
+    /// The cross product of two directions of length [`DIR_ONE`], divided by [`DIR_ONE`] and
+    /// rounded: for perpendicular unit directions, the third unit direction of the frame.
+    #[must_use]
+    pub fn cross_dir(self, o: Self) -> Self {
+        let (a, b) = (self.wide(), o.wide());
+        let f = |v: i64| saturate_i32(div_round(v.into(), DIR_ONE.into()));
+        Self::new(
+            f(a[1] * b[2] - a[2] * b[1]),
+            f(a[2] * b[0] - a[0] * b[2]),
+            f(a[0] * b[1] - a[1] * b[0]),
+        )
+    }
+
     /// The distance covered in `dt_us` microseconds at this velocity (mm/s), rounded to nearest.
     #[must_use]
     pub fn travel(self, dt_us: i64) -> Self {
@@ -183,9 +199,102 @@ impl Neg for Vec3 {
     }
 }
 
+/// A position and an orientation, as a right-handed frame of unit directions of length
+/// [`DIR_ONE`]: a tracked hand. Local coordinates are `x` along `right`, `y` along `up` and `z`
+/// along `forward` (note: forward is local +z here, where Godot's is -z).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Frame {
+    pub pos: Vec3,
+    pub forward: Vec3,
+    pub up: Vec3,
+}
+
+impl Default for Frame {
+    /// At the origin, facing -z (Godot's forward), y up.
+    fn default() -> Self {
+        Self {
+            pos: Vec3::ZERO,
+            forward: Vec3::new(0, 0, -DIR_ONE),
+            up: Vec3::new(0, DIR_ONE, 0),
+        }
+    }
+}
+
+impl Frame {
+    /// A frame from a position and two directions of any length (the bridge's quantized basis).
+    /// They are rescaled to [`DIR_ONE`]; a zero direction falls back to the default one.
+    ///
+    /// `forward` and `up` must be perpendicular (the bridge passes an orthonormal basis): they are
+    /// not re-orthogonalized, and a skewed pair gives a skewed, shortened `right`.
+    #[must_use]
+    pub fn new(pos: Vec3, forward: Vec3, up: Vec3) -> Self {
+        let d = Self::default();
+        let unit = |v: Vec3, fallback: Vec3| match v.with_length(DIR_ONE) {
+            Vec3::ZERO => fallback,
+            u => u,
+        };
+        Self {
+            pos,
+            forward: unit(forward, d.forward),
+            up: unit(up, d.up),
+        }
+    }
+
+    /// The third direction: `forward × up`.
+    #[must_use]
+    pub fn right(&self) -> Vec3 {
+        self.forward.cross_dir(self.up)
+    }
+
+    /// The world direction (not position) of a local offset in mm.
+    #[must_use]
+    pub fn rotate(&self, local: Vec3) -> Vec3 {
+        let one = i64::from(DIR_ONE);
+        self.right().scale(local.x.into(), one)
+            + self.up.scale(local.y.into(), one)
+            + self.forward.scale(local.z.into(), one)
+    }
+
+    /// The world position of a local point in mm.
+    #[must_use]
+    pub fn to_world(&self, local: Vec3) -> Vec3 {
+        self.pos + self.rotate(local)
+    }
+
+    /// The local coordinates of a world point, in mm.
+    #[must_use]
+    pub fn to_local(&self, world: Vec3) -> Vec3 {
+        let d = world - self.pos;
+        let one = i128::from(DIR_ONE);
+        let f = |axis: Vec3| saturate_i32(div_round(d.dot(axis).into(), one));
+        Vec3::new(f(self.right()), f(self.up), f(self.forward))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_rotate_and_invert() {
+        let f = Frame::default();
+        // Facing -z with y up, right is +x.
+        assert_eq!(f.right(), Vec3::new(DIR_ONE, 0, 0));
+        assert_eq!(f.to_world(Vec3::new(10, 20, 30)), Vec3::new(10, 20, -30));
+        // Turned to face +x: right is +z.
+        let g = Frame::new(Vec3::new(5, 6, 7), Vec3::new(3, 0, 0), Vec3::new(0, 9, 0));
+        assert_eq!(g.forward, Vec3::new(DIR_ONE, 0, 0));
+        assert_eq!(g.right(), Vec3::new(0, 0, DIR_ONE));
+        let local = Vec3::new(-40, 25, 150);
+        let w = g.to_world(local);
+        assert_eq!(w, Vec3::new(5 + 150, 6 + 25, 7 - 40));
+        assert_eq!(g.to_local(w), local);
+        // A zero direction falls back to the default.
+        assert_eq!(
+            Frame::new(Vec3::ZERO, Vec3::ZERO, Vec3::ZERO),
+            Frame::default()
+        );
+    }
 
     #[test]
     fn isqrt_edges() {
