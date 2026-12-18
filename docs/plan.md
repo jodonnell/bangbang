@@ -282,8 +282,18 @@ caused by the game.
 Stretch: a real-time replay of your run after a win (the deterministic core makes this a matter
 of recording inputs), more levels, hand tracking, a level-select hub.
 
-## Open questions
+## Decisions taken as defaults (2026-12-17, overnight run; the user may change them)
 
-- Setting and visual identity for the first level.
-- Should dying restart the whole level or the current wave?
-- Does punching need a minimum hand speed to kill?
+- **Setting:** a plain, neutral room (concrete-grey walls, a few doorways, waist-high cover and
+  tables), a placeholder for a real setting later.
+- **Death:** restarts the whole level.
+- **Punching:** a fist or held prop kills only above a minimum hand speed (a tunable, starting at
+  2 m/s); slower contact just pushes.
+- **Scope of the overnight run:** milestones 0–4 and 6. Milestone 5 (polish) waits for the user's
+  judgement in the headset. Everything judged by feel ships with sensible defaults and is listed as
+  untried in the headset.
+
+## Progress
+
+| Task | Branch | Commit | Notes |
+| --- | --- | --- | --- |
