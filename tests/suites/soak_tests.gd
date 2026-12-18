@@ -88,11 +88,12 @@ func _stress_soak() -> void:
 	_check(is_equal_approx(viewport.scaling_3d_scale, 1.5), "the render scale on the viewport")
 	while world.warming():
 		await _frames(1)
-	# The stress level's views replaced the arena's, the flash on the camera included.
-	var flashes := game.find_children("DeathFlash*", "", true, false)
-	_check(flashes.size() == 1, "one death flash after the level changed (%d)" % flashes.size())
-	_check(flashes.size() == 1 and flashes[0].get_parent() is Camera3D, "on the camera")
-	_check(game.find_children("Views*", "", true, false).size() == 1, "one set of views")
+	# The stress level's views replaced the arena's, the flash on the camera included. Counted by
+	# kind: Godot renames a leftover's twin, so its name wouldn't show it.
+	var camera := game.rig().get_node("Camera")
+	var on_camera := camera.get_children().filter(func(n: Node) -> bool: return n is MeshInstance3D)
+	_check(on_camera.size() == 1, "one death flash on the camera after the level changed (%d)" % on_camera.size())
+	_check(world.get_child_count() == 1, "one set of views (%d)" % world.get_child_count())
 	var nodes := root.get_tree().get_node_count()
 	await _frames(3 * 120)
 	_check(world.phase() == "playing", "it plays on")

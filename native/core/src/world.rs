@@ -33,7 +33,7 @@
 //!
 //! Per-tick cost, beyond M1a's bullets (512 slots, each swept against the walls near it, found
 //! through the level's grid (`broad`), and up to [`MAX_TARGETS`] targets, each first rejected by
-//! its bounds, computed once a step): the props (at most [`MAX_PROPS`]) are scanned twice (grab
+//! its bounds, computed once a step for up to 16 targets, else a sweep): the props (at most [`MAX_PROPS`]) are scanned twice (grab
 //! search for a pressing hand, flight for the flying ones); a flying prop sweeps against the walls, two hands
 //! and the live foes (two shapes per enemy); punches sweep up to six probes per hand against them
 //! (the fist, and the held prop's tip or, for a melee prop, five points along it). A deflected

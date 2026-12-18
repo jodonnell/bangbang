@@ -1569,10 +1569,25 @@ fn a_stress_respawn_gives_the_gun_back() {
             grip: Vec3::ZERO,
         };
         world.props[gun].gun.shots_left = 0;
+        let (from, up) = (Vec3::new(0, 1_200, 0), Vec3::new(0, DIR_ONE, 0));
+        world.hands[RIGHT].prev_pose = Some((gun, from, up));
+        world.hands[RIGHT].swept = Some(Motion::new((from, up), (from + Vec3::new(0, 0, 50), up)));
         assert!(world.stress_respawn(i, &mut events));
         assert_eq!(world.hands[RIGHT].held, None, "out of the hand");
+        assert_eq!(world.hands[RIGHT].prev_pose, None, "and out of its swing");
+        assert_eq!(world.hands[RIGHT].swept, None);
         assert_eq!(world.enemies()[i].gun, Some(gun), "its own gun");
         assert_eq!(world.props[gun].state, PropState::Carried { enemy: i });
         assert!(world.props[gun].gun.shots_left > 0, "loaded");
     }
+}
+
+/// The event budget's shares, in numbers: sized for twelve active enemies (the stress level's cap),
+/// the deflections' share included, not for the arena's four. Change them only with the rules.
+#[test]
+fn the_event_budget_covers_twelve_active_enemies() {
+    assert_eq!(ACTIVE_ENEMY_CAPACITY, 12);
+    // Every bullet in the pool, 8 turret shots, and each enemy's pellets.
+    assert_eq!(DEFLECT_EVENTS, 512 + 8 + 12 * MAX_ENEMY_STEPS * MAX_PELLETS);
+    assert_eq!(MAX_EVENTS_PER_TICK, 2_428);
 }

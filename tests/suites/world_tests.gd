@@ -206,6 +206,22 @@ func _bullet_dets() -> Array[float]:
 	return dets
 
 
+## Where the player's bullets (drawn mirrored: see `_bullet_dets`) or the enemies' are drawn.
+func _bullets_of(player: bool) -> Array[Vector3]:
+	var buffer := _world.bullet_field().multimesh.buffer
+	var found: Array[Vector3] = []
+	for i in range(0, buffer.size(), 12):
+		var rows := Basis(
+			Vector3(buffer[i], buffer[i + 1], buffer[i + 2]),
+			Vector3(buffer[i + 4], buffer[i + 5], buffer[i + 6]),
+			Vector3(buffer[i + 8], buffer[i + 9], buffer[i + 10])
+		)
+		var det := rows.determinant()
+		if (det < 0.0) if player else (det > 0.0):
+			found.append(Vector3(buffer[i + 3], buffer[i + 7], buffer[i + 11]))
+	return found
+
+
 ## The flash nodes shown now.
 func _flashes_up() -> Array[MeshInstance3D]:
 	var up: Array[MeshInstance3D] = []
@@ -420,8 +436,8 @@ func _rate_limit() -> void:
 	_check(_world.haptic_total() == total + 2, "and goes 100 ms later")
 
 
-## A bat swung back and forth ahead of the head, towards the first enemy, sends one of its bullets
-## back: the event, the knock on the Player bus and the swinging hand's pulse, once each.
+## A bat swung back and forth ahead of the head, on the nearest bullet's line, sends it back: the event, the knock on the Player bus where they met, the swinging hand's pulse, once
+## each, and the bullet, now drawn as the player's, flying away from the player.
 func _deflect() -> void:
 	var bat := -1
 	for i in _world.prop_count():
@@ -440,14 +456,21 @@ func _deflect() -> void:
 	_check(_world.prop_info(bat)["state"] == "held_right", "the right hand holds the bat")
 	var sounds: Dictionary = _world.sound_info()["counts"]
 	_check(_hapt("deflect", "right") == 0 and int(sounds["deflect"]) == 0, "nothing deflected yet")
-	# Held upright, its tip above the eyes, 6 m/s between 35 and 75 cm ahead.
+	# Held upright by its middle at eye height, 6 m/s between 35 and 75 cm ahead.
 	var upright := Basis(Vector3.RIGHT, PI / 2)
 	var frames := 0
+	var toward := Vector3.FORWARD
+	var hand := Vector3.ZERO
+	_check(_bullets_of(true).is_empty(), "no bullet of the player's yet")
 	while _world.event_count("BulletDeflected") == 0 and _world.phase() == "playing" and frames < 3000:
-		var head: Vector3 = _world.enemy_info(0)["head"]
-		var toward := Vector3(head.x - HEAD.x, 0, head.z - HEAD.z).normalized()
+		var nearest: Vector3 = _world.enemy_info(0)["head"]
+		for b in _bullets_of(false):
+			if b.distance_to(HEAD) < nearest.distance_to(HEAD):
+				nearest = b
+		toward = Vector3(nearest.x - HEAD.x, 0, nearest.z - HEAD.z).normalized()
 		var ahead := 0.35 + 0.05 * absf(float(frames % 16) - 8.0)
-		_pose(HEAD + toward * ahead + Vector3(0, -0.45, 0), upright, true, false, _waving(), false)
+		hand = HEAD + toward * ahead
+		_pose(hand, upright, true, false, _waving(), false)
 		await _frames(1)
 		frames += 1
 	_check(_world.event_count("BulletDeflected") == 1, "the swung bat deflects a bullet (%d frames)" % frames)
@@ -456,8 +479,21 @@ func _deflect() -> void:
 	var sound := _world.sound_info()
 	_check(int((sound["counts"] as Dictionary)["deflect"]) == 1, "one knock")
 	_check(sound["last"] == "deflect" and sound["last_bus"] == "Player", "on the Player bus (%s)" % sound)
-	var off: float = (sound["last_at"] as Vector3).distance_to(HEAD)
-	_check(off < 1.2, "where the bullet met the bat (%.2f m from the eyes)" % off)
+	# On the bat's side, not at the hand in its middle.
+	var off: Vector3 = (sound["last_at"] as Vector3) - hand
+	off.y = 0.0
+	_check(
+		off.length() > 0.02 and off.length() < 0.12, "where the bullet met the bat (%.3f m off its axis)" % off.length()
+	)
+	var before := _bullets_of(true)
+	_check(before.size() == 1, "the bullet is drawn as the player's (%d)" % before.size())
+	_pose(hand, upright, true, false, _waving(), false)
+	await _frames(1)
+	var after := _bullets_of(true)
+	_check(after.size() == 1, "and still flies")
+	if before.size() == 1 and after.size() == 1:
+		var way := (after[0] - before[0]).normalized()
+		_check(way.dot(toward) > 0.5, "back, away from the player (%s, the enemy %s)" % [way, toward])
 	_rig.script_poses([])
 
 
