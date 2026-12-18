@@ -569,8 +569,18 @@ func _bot_playthrough() -> void:
 	var placed := 0
 	for i in _world.prop_count():
 		var p: Vector3 = _world.prop_info(i)["position"]
-		if _world.prop_view(i).position.distance_to(p) < 0.002:
+		var off := _world.prop_view(i).position - p
+		if Vector2(off.x, off.z).length() < 0.002:
 			placed += 1
+		if _world.prop_info(i)["state"] != "resting":
+			continue
+		# Drawn lying on the table's top (0.75 m): not through it, not over it.
+		var view := _world.prop_view(i)
+		var box := view.transform * view.mesh.get_aabb()
+		var kind: String = _world.prop_info(i)["kind"]
+		_check_near(box.position.y, 0.75, 1e-3, "the %s rests on the table" % kind)
+		if kind in ["pistol", "shotgun", "smg"]:
+			_check(box.size.y < 0.06, "the %s lies on its side (%.3f m high)" % [kind, box.size.y])
 	_check(placed == 7, "their views with them (%d)" % placed)
 	_check(root.get_tree().get_node_count() == nodes, "the same nodes after restarting")
 	_check(_game.rig() == _rig, "the same rig")

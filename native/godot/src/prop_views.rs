@@ -203,9 +203,32 @@ fn shotgun(b: &mut MeshBuilder, s: &GunStats) {
     );
 }
 
+/// How each kind lies on a surface, relative to its core pose (the centre, level, a radius above the
+/// surface): a gun on its side, its handle to the right; the rest as they are; each lowered or
+/// raised so its mesh, not the core's rounder shape, touches the surface.
+fn rest_poses(
+    meshes: &[Gd<ArrayMesh>; PROP_KINDS],
+    t: &WorldTunables,
+) -> [Transform3D; PROP_KINDS] {
+    PropKind::ALL.map(|kind| {
+        let basis = if kind.gun().is_some() {
+            Basis::from_axis_angle(Vector3::BACK, std::f32::consts::FRAC_PI_2)
+        } else {
+            Basis::IDENTITY
+        };
+        let lowest = (Transform3D::new(basis, Vector3::ZERO) * meshes[kind.index()].get_aabb())
+            .position
+            .y;
+        let surface = -metres(Vec3::new(0, t.props.shape(kind).radius_mm, 0)).y;
+        Transform3D::new(basis, Vector3::new(0.0, surface - lowest, 0.0))
+    })
+}
+
 /// The prop views: one node per prop slot.
 #[derive(Debug)]
 pub(crate) struct PropViews {
+    /// How each kind lies at rest ([`rest_poses`]).
+    rest: [Transform3D; PROP_KINDS],
     nodes: Vec<Gd<MeshInstance3D>>,
     shown: Vec<bool>,
     /// What each view last drew (a resting prop that is unchanged is skipped).
@@ -235,6 +258,7 @@ impl PropViews {
         }
         let n = nodes.len();
         Self {
+            rest: rest_poses(&meshes, world.tunables()),
             nodes,
             shown: vec![false; n],
             last: vec![None; n],
@@ -256,7 +280,7 @@ impl PropViews {
                 continue;
             }
             self.last[i] = Some(*p);
-            let transform = prop_transform(world, p, arms);
+            let transform = prop_transform(world, p, arms, &self.rest[p.kind.index()]);
             let show = transform.is_some();
             if let Some(t) = transform {
                 node.set_transform(t);
@@ -289,7 +313,12 @@ impl PropViews {
 /// Where prop `p` is drawn, or `None` when it is hidden (an enemy's gun before the enemy comes
 /// in). A carried gun is in its enemy's hand, as `arms` poses it (at the core's muzzle once the
 /// arm is up, where the core has it while the enemy aims and fires).
-fn prop_transform(world: &World, p: &Prop, arms: &ArmRig) -> Option<Transform3D> {
+fn prop_transform(
+    world: &World,
+    p: &Prop,
+    arms: &ArmRig,
+    rest: &Transform3D,
+) -> Option<Transform3D> {
     let basis = match p.state {
         PropState::Held { hand, .. } => frame_basis(&world.hand(hand).frame),
         PropState::Carried { enemy } => {
@@ -310,7 +339,9 @@ fn prop_transform(world: &World, p: &Prop, arms: &ArmRig) -> Option<Transform3D>
                 Basis::from_axis_angle(spin_axis, radians) * base
             }
         }
-        PropState::Resting => axis_basis(unit(p.axis)),
+        PropState::Resting => {
+            return Some(Transform3D::new(axis_basis(unit(p.axis)), metres(p.pos)) * *rest);
+        }
     };
     Some(Transform3D::new(basis, metres(p.pos)))
 }

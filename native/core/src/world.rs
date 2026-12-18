@@ -1316,6 +1316,11 @@ impl World {
         if floor && (f.bounced || next.y < t.rest_speed_mm_s) {
             p.state = PropState::Resting;
             p.spin_mdeg_s = 0;
+            // It lies down, whichever way it pointed in the air.
+            p.axis = match Vec3::new(p.axis.x, 0, p.axis.z).with_length(DIR_ONE) {
+                Vec3::ZERO => Vec3::new(0, 0, -DIR_ONE),
+                flat => flat,
+            };
             events.push(Event::PropLanded { prop: i, at });
             return;
         }
@@ -3434,6 +3439,29 @@ mod tests {
         assert_eq!(p.pos, rig.pos[RIGHT]);
         assert_eq!(p.axis, Vec3::new(DIR_ONE, 0, 0));
         assert_eq!(p.tip(&world.tunables().props), p.pos + Vec3::new(120, 0, 0));
+    }
+
+    #[test]
+    fn a_landed_prop_lies_flat() {
+        // Let go pointing down and ahead, straight down and level: it lands level, still facing
+        // the way it did.
+        for (axis, flat) in [
+            (Vec3::new(3, -4, 0), Vec3::new(DIR_ONE, 0, 0)),
+            (Vec3::new(0, -1, 0), Vec3::new(0, 0, -DIR_ONE)),
+            (Vec3::new(0, 0, 1), Vec3::new(0, 0, DIR_ONE)),
+        ] {
+            let at = Vec3::new(1_500, 600, 1_500);
+            let level = room_with(&[(PropKind::Pistol, at, axis)]);
+            let mut world = World::new(level, real_time());
+            world.props[0].state = PropState::Falling(Flight {
+                origin: at,
+                ..Flight::default()
+            });
+            Rig::new().hold(&mut world, 200);
+            let p = world.props()[0];
+            assert_eq!(p.state, PropState::Resting);
+            assert!((p.axis - flat).length() <= 2, "{axis:?}: {:?}", p.axis);
+        }
     }
 
     #[test]
