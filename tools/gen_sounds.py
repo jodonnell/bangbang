@@ -11,6 +11,7 @@ distinct characters, to be replaced or tuned by ear in the headset:
 - gun_pistol, gun_shotgun, gun_smg: a noise crack, a low thump and a short metal ring, the shotgun
   longest and lowest, the SMG shortest.
 - click: an empty gun's dry tick. throw: a whoosh (band-swept noise).
+- deflect: a bat sending a bullet back: a hard wooden knock with a short bright ring.
 - tick: a soft wooden clock tick. The game plays one every half second of world time.
 - ratchet: a wind-up, clicks coming faster and higher: an enemy starts to aim or winds up a punch.
 - burst: an automaton flying apart: a clank, twanging springs and small cogs ringing as they land.
@@ -122,6 +123,19 @@ def throw(seed):
         y += a * (rng.noise() - y)
         out.append(y * math.sin(math.pi * p) ** 1.5)
     return normalize(highpass(out, 150), 0.7)
+
+
+def deflect(seed):
+    rng = Rng(seed)
+    n = frames(0.3)
+    out = []
+    for i in range(n):
+        t = i / RATE
+        knock = math.sin(2 * math.pi * 420 * t) * math.exp(-t * 60) + 0.6 * math.sin(2 * math.pi * 1130 * t) * math.exp(-t * 110)
+        out.append(knock + 0.5 * rng.noise() * math.exp(-t * 250))
+    strike(out, 0.0, 1900, 0.3, 20, COG)
+    fade_out(out)
+    return normalize(out, 0.8)
 
 
 def strike(out, start, freq, amp, decay, partials):
@@ -264,6 +278,7 @@ SOUNDS = {
     "gun_smg": lambda: gunshot(13, 0.22, 6500, 180, 0.08),
     "click": lambda: click(14),
     "throw": lambda: throw(15),
+    "deflect": lambda: deflect(18),
     "tick": tick,
     "ratchet": ratchet,
     "burst": lambda: burst(16),

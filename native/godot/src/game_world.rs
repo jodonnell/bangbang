@@ -97,7 +97,7 @@ const COST_BUCKET_US: u32 = 5;
 const COST_BUCKETS: usize = 200;
 
 /// Event kinds, for counting (`event_count`).
-const EVENT_NAMES: [&str; 28] = [
+const EVENT_NAMES: [&str; 29] = [
     "TurretFired",
     "BulletRefused",
     "BulletHitWall",
@@ -126,6 +126,7 @@ const EVENT_NAMES: [&str; 28] = [
     "EnemyKilled",
     "PlayerKilled",
     "WaveCleared",
+    "BulletDeflected",
 ];
 /// `LevelWon` is counted apart (the array above is full).
 const WON_NAME: &str = "LevelWon";
@@ -160,6 +161,7 @@ fn event_index(e: &Event) -> usize {
         Event::EnemyKilled(_) => 25,
         Event::PlayerKilled { .. } => 26,
         Event::WaveCleared { .. } => 27,
+        Event::BulletDeflected { .. } => 28,
         Event::LevelWon => EVENT_NAMES.len(),
     }
 }
@@ -1111,6 +1113,10 @@ impl GameWorld {
                     views.audio.play(Sound::Throw, hand_at(hand));
                 }
                 Event::BulletBlocked { hand, .. } => h.want(hand.index(), PulseKind::Block),
+                Event::BulletDeflected { at, by_hand, .. } => {
+                    h.want(by_hand.index(), PulseKind::Deflect);
+                    views.audio.play(Sound::Deflect, metres(at));
+                }
                 Event::TargetPunched { hand, .. } => h.want(hand.index(), PulseKind::Punch),
                 Event::EnemyFired { enemy, prop } => {
                     if let Some(e) = world.enemies().get(enemy) {

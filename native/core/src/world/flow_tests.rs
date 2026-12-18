@@ -6,6 +6,7 @@ use crate::clock::SCALE_ONE;
 use crate::enemy::EnemyKind;
 use crate::level::EnemySpawn;
 use crate::prop::PropKind;
+use crate::test_rng::Lcg;
 
 const TICK: u32 = 8_333;
 const EYES: Vec3 = Vec3::new(0, 1_600, 0);
@@ -1083,9 +1084,10 @@ fn steps_never_grow_the_event_buffer_in_the_worst_enemy_tick() {
     assert_eq!(spawns, 4);
     // Each enemy's share: its spawn, then per transition a shot and a hit or refusal per pellet.
     assert_eq!(EVENTS_PER_ENEMY, 1 + MAX_ENEMY_STEPS * (1 + MAX_PELLETS));
-    // The enemies' share of the budget is needed: without it (sized for any level's cap), this
-    // tick would not fit.
-    let without_enemies = MAX_EVENTS_PER_TICK - ACTIVE_ENEMY_CAPACITY * EVENTS_PER_ENEMY;
+    // The enemies' share of the budget (sized for any level's cap) is needed: without it (and with no bat deflecting, the
+    // deflections' share), this tick would not fit.
+    let without_enemies =
+        MAX_EVENTS_PER_TICK - DEFLECT_EVENTS - ACTIVE_ENEMY_CAPACITY * EVENTS_PER_ENEMY;
     assert!(events.len() > without_enemies, "{}", events.len());
 }
 
@@ -1172,6 +1174,171 @@ fn worst_case_tick() {
         world.live_bullets()
     );
     assert_eq!(active, 4);
+}
+
+/// The arena at the content caps, timed per tick: the arena's boxes and props, four gunmen (two
+/// pistols behind the cover, two shotgunners close in) standing and firing with deep magazines,
+/// the bullet pool topped up to 512 every tick with bullets of both teams flying every way
+/// through the room at the enemies' and the player's speeds, every free prop thrown again each
+/// tick, the player holding a pistol (left) and an SMG (right), both firing, hands moving. An
+/// enemy that dies is put back (outside the timing), so four stay active. Run in release:
+/// `cargo test --release -p game_core arena_at_caps_tick -- --ignored --nocapture`.
+///
+/// It prints the mean, p50, p99 and max of `World::step`, and the final world's digest: the state
+/// is deterministic (only the timings vary), so the digest must not change when only speed does.
+#[test]
+#[ignore = "a benchmark: run in release, by hand"]
+fn arena_at_caps_tick() {
+    use std::time::{Duration, Instant};
+    const TICKS: usize = 5_000;
+    let arena = LevelDesc::arena();
+    let gunmen: Vec<EnemySpawn> = [0, 1, 2, 6]
+        .iter()
+        .map(|&i| EnemySpawn {
+            wave: 0,
+            delay_us: 0,
+            ..arena.enemies[i].clone()
+        })
+        .collect();
+    assert_eq!(
+        gunmen.iter().map(|e| e.kind).collect::<Vec<_>>(),
+        [
+            EnemyKind::Pistol,
+            EnemyKind::Pistol,
+            EnemyKind::Shotgun,
+            EnemyKind::Shotgun
+        ]
+    );
+    let level = sandbox_with(gunmen);
+    let mut t = prompt(real_time());
+    t.guns.pistol.shots = 250;
+    t.guns.shotgun.shots = 250;
+    t.guns.smg.shots = 250;
+    let mut world = World::new(level, t);
+    // Both hands take a gun from the table.
+    let find = |w: &World, kind: PropKind| {
+        w.props()
+            .iter()
+            .position(|p| p.kind == kind && p.state == PropState::Resting)
+            .expect("on the table")
+    };
+    let (pistol, smg) = (find(&world, PropKind::Pistol), find(&world, PropKind::Smg));
+    let mut rig = Rig::new();
+    rig.pos[LEFT] = world.props()[pistol].pos + Vec3::new(0, 60, 0);
+    rig.pos[RIGHT] = world.props()[smg].pos + Vec3::new(0, 60, 0);
+    let mut events = World::new_event_buffer();
+    rig.step(&mut world, &mut events);
+    rig.hands[LEFT].grip = true;
+    rig.hands[RIGHT].grip = true;
+    rig.step(&mut world, &mut events);
+    assert_eq!(world.hand(Hand::Left).held, Some(pistol));
+    assert_eq!(world.hand(Hand::Right).held, Some(smg));
+    // Wait for the gunmen to reach their standoffs and start aiming.
+    for _ in 0..2_000 {
+        rig.step(&mut world, &mut events);
+        if world.enemies()[..4].iter().all(|e| {
+            matches!(
+                e.state,
+                EnemyState::Aiming { .. } | EnemyState::Firing { .. }
+            )
+        }) {
+            break;
+        }
+    }
+    assert_eq!(world.enemies().iter().filter(|e| e.is_active()).count(), 4);
+    let (mut enemies, mut props) = (world.enemies, world.props.clone());
+    let (mut revived, mut enemy_shots) = (0, 0);
+    let room = Aabb::new(
+        Vec3::new(-3_900, 50, -5_400),
+        Vec3::new(3_900, 2_950, 2_400),
+    );
+    let mut rng = Lcg(0x5eed_c0de);
+    let mut times = Vec::with_capacity(TICKS);
+    for i in 0..TICKS {
+        // Outside the timing: put an enemy killed last tick back as it was before that tick (with
+        // its gun), top the pool up, throw the props.
+        for (e, before) in enemies.iter().enumerate().take(4) {
+            if !world.enemies[e].is_active() {
+                world.enemies[e] = *before;
+                if let Some(g) = before.gun {
+                    world.props[g] = props[g];
+                }
+                revived += 1;
+            }
+        }
+        enemies = world.enemies;
+        props.clone_from(&world.props);
+        while world.live_bullets() < MAX_BULLETS {
+            let origin = Vec3::new(
+                rng.range(room.min.x, room.max.x),
+                rng.range(room.min.y, room.max.y),
+                rng.range(room.min.z, room.max.z),
+            );
+            if world.level.boxes.iter().any(|b| b.contains(origin)) {
+                continue;
+            }
+            let dir = Vec3::new(
+                rng.range(-1_000, 1_000),
+                rng.range(-300, 300),
+                rng.range(-1_000, 1_000),
+            );
+            let (team, speed) = if rng.coin() {
+                (Team::Enemy, 4_000)
+            } else {
+                (Team::Player, rng.range(10_000, 12_000))
+            };
+            let velocity = dir.with_length(speed);
+            if velocity != Vec3::ZERO {
+                world.bullets.spawn(origin, velocity, team).unwrap();
+            }
+        }
+        for p in 0..world.props.len() {
+            if matches!(
+                world.props[p].state,
+                PropState::Resting | PropState::Falling(_)
+            ) {
+                let x = -3_000 + 200 * i32::try_from(p).unwrap();
+                world.props[p].state = PropState::Thrown(Flight {
+                    origin: Vec3::new(x, 1_200, -1_500),
+                    velocity: Vec3::new(rng.range(-3_000, 3_000), 3_000, rng.range(-4_000, 0)),
+                    ..Flight::default()
+                });
+            }
+        }
+        // Hands sway (a punch-speed swing now and then); both triggers pulled on a cadence.
+        let sway = i32::try_from(i % 60).unwrap() * 12;
+        rig.pos[LEFT] = EYES + Vec3::new(-300 + sway, -400, -350);
+        rig.pos[RIGHT] = EYES + Vec3::new(300 - sway, -400, -350);
+        rig.hands[LEFT].forward = Vec3::new(rng.range(-600, 600), 0, -1_000);
+        rig.hands[RIGHT].forward = Vec3::new(rng.range(-600, 600), 0, -1_000);
+        rig.hands[LEFT].trigger = i % 30 == 0;
+        rig.hands[RIGHT].trigger = i % 20 == 0;
+        let start = Instant::now();
+        rig.step(&mut world, &mut events);
+        times.push(start.elapsed());
+        enemy_shots += events
+            .iter()
+            .filter(|e| matches!(e, Event::EnemyFired { .. }))
+            .count();
+        assert!(world.live_bullets() > 400, "the pool stays near full");
+    }
+    let active = world.enemies().iter().filter(|e| e.is_active()).count();
+    let mut sorted = times.clone();
+    sorted.sort();
+    let n = u32::try_from(TICKS).unwrap();
+    let mean = times.iter().sum::<Duration>() / n;
+    eprintln!(
+        "arena at caps: mean {mean:?}, p50 {:?}, p99 {:?}, max {:?} over {TICKS} ticks; \
+         {} bullets, {active} enemies active ({revived} put back, {enemy_shots} enemy shots); digest {}",
+        sorted[TICKS / 2],
+        sorted[TICKS * 99 / 100],
+        sorted[TICKS - 1],
+        world.live_bullets(),
+        world.digest()
+    );
+    assert_eq!(active, 4);
+    assert_eq!(world.hand(Hand::Left).held, Some(pistol));
+    assert_eq!(world.hand(Hand::Right).held, Some(smg));
 }
 
 #[test]

@@ -50,7 +50,9 @@ impl Aabb {
             && (self.min.z..=self.max.z).contains(&p.z)
     }
 
-    fn overlaps(&self, o: &Self) -> bool {
+    /// Whether the two (closed) boxes share a point.
+    #[must_use]
+    pub fn overlaps(&self, o: &Self) -> bool {
         self.min.x <= o.max.x
             && o.min.x <= self.max.x
             && self.min.y <= o.max.y
@@ -134,6 +136,38 @@ impl Shape {
         }
     }
 
+    /// The point of the shape's core (the sphere's centre, the capsule's axis segment) nearest
+    /// `p`, rounded to the millimetre: `p` minus it is the outward normal at a surface point `p`.
+    #[must_use]
+    pub fn nearest_core_point(&self, p: Vec3) -> Vec3 {
+        match *self {
+            Self::Sphere { center, .. } => center,
+            Self::Capsule { a, b, .. } => {
+                let u = b - a;
+                let uu = i64::try_from(u.length_sq()).unwrap_or(i64::MAX);
+                let mu = (p - a).dot(u);
+                if uu == 0 || mu <= 0 {
+                    a
+                } else if mu >= uu {
+                    b
+                } else {
+                    Vec3::lerp(a, b, mu, uu)
+                }
+            }
+        }
+    }
+
+    /// The smallest box around the shape. A sweep that misses it misses the shape: it is the
+    /// reject [`Shape::sweep`] starts with (the segment's box grown by the radius against the
+    /// core's box), turned round so it can be computed once per shape.
+    #[must_use]
+    pub fn bounds(&self) -> Aabb {
+        match *self {
+            Self::Sphere { center, radius } => Aabb::new(center, center).grown(radius),
+            Self::Capsule { a, b, radius } => Aabb::new(a, b).grown(radius),
+        }
+    }
+
     /// The radius around the core.
     #[must_use]
     pub fn radius(&self) -> i32 {
@@ -179,8 +213,22 @@ fn fraction(num: i128, den: i128) -> u32 {
 }
 
 /// Where the segment `p0`→`p1` first enters `aabb` (slab test, exact rationals).
+///
+/// A segment whose bounding box misses `aabb` can't touch it, so that is checked first: six
+/// compares instead of the slab test's 128-bit products, and the answer for almost every pair of
+/// a bullet and a box. The result is exactly [`sweep_box_slab`]'s.
 #[must_use]
 pub fn sweep_box(p0: Vec3, p1: Vec3, aabb: &Aabb) -> Option<u32> {
+    if !Aabb::new(p0, p1).overlaps(aabb) {
+        return None;
+    }
+    sweep_box_slab(p0, p1, aabb)
+}
+
+/// The slab test alone, for any segment: [`sweep_box`] without its cheap reject (the reference it
+/// is tested against).
+#[must_use]
+pub fn sweep_box_slab(p0: Vec3, p1: Vec3, aabb: &Aabb) -> Option<u32> {
     let (p, q) = (wide(p0), wide(p1));
     let (lo, hi) = (wide(aabb.min), wide(aabb.max));
     // Entry and exit times as fractions num/den with den > 0, starting with the whole segment.
@@ -459,6 +507,109 @@ mod tests {
         assert_eq!(c.core_distance(v(0, -200, 0)), 200, "below the bottom end");
         assert_eq!(c.core_distance(v(0, 1_300, 400)), 500, "past the top end");
         assert_eq!(c.core_distance(v(30, 999, -40)), 50);
+    }
+
+    /// A seeded random point near the origin's few metres, or (now and then) far out.
+    fn point(rng: &mut crate::test_rng::Lcg, span: i32) -> Vec3 {
+        v(
+            rng.range(-span, span),
+            rng.range(-span, span),
+            rng.range(-span, span),
+        )
+    }
+
+    /// A segment that is often near `around`: grazing, touching, inside or just missing it, and
+    /// now and then axis-aligned or a single point.
+    fn segment(rng: &mut crate::test_rng::Lcg, around: Vec3, span: i32) -> (Vec3, Vec3) {
+        let p0 = around + point(rng, span);
+        let reach = rng.pick(&[0, 1, 2, 30, 300, span, MAX_SWEEP_MM / 2]);
+        let mut d = point(rng, reach);
+        match rng.next() % 6 {
+            0 => d = v(d.x, 0, 0),
+            1 => d = v(0, d.y, d.z),
+            2 => d = Vec3::ZERO,
+            _ => {}
+        }
+        (p0, p0 + d)
+    }
+
+    #[test]
+    fn the_box_reject_changes_no_answer() {
+        // Differential: the cheap reject plus the slab test against the slab test alone.
+        let mut rng = crate::test_rng::Lcg(0xb0c5);
+        let mut hits = 0;
+        for i in 0..200_000 {
+            let span = [50, 1_000, 5_000][i % 3];
+            let a = point(&mut rng, span);
+            let half = point(&mut rng, span / 2);
+            let aabb = Aabb::from_center(a, v(half.x.abs(), half.y.abs(), half.z.abs()));
+            // Snap one end to a face or corner now and then, so touching is tested exactly.
+            let (p0, mut p1) = segment(&mut rng, a, span);
+            if i % 5 == 0 {
+                p1 = v(aabb.min.x, p1.y, rng.pick(&[aabb.min.z, aabb.max.z, p1.z]));
+            }
+            let fast = sweep_box(p0, p1, &aabb);
+            assert_eq!(
+                fast,
+                sweep_box_slab(p0, p1, &aabb),
+                "{p0:?} {p1:?} {aabb:?}"
+            );
+            hits += usize::from(fast.is_some());
+        }
+        assert!(
+            hits > 10_000,
+            "the cases hit often enough to mean something: {hits}"
+        );
+    }
+
+    #[test]
+    fn a_sweep_that_misses_the_bounds_misses_the_shape() {
+        // The reject the bullets run once per target per step: missing `bounds` is a miss.
+        let mut rng = crate::test_rng::Lcg(0x5afe);
+        let mut near_misses = 0;
+        for i in 0..100_000 {
+            let c = point(&mut rng, 2_000);
+            let radius = rng.range(0, 400);
+            let shape = if i % 2 == 0 {
+                Shape::Sphere { center: c, radius }
+            } else {
+                Shape::Capsule {
+                    a: c,
+                    b: c + point(&mut rng, 1_000),
+                    radius,
+                }
+            };
+            let (p0, p1) = segment(&mut rng, c, 1_500);
+            if !shape.bounds().overlaps(&Aabb::new(p0, p1)) {
+                assert_eq!(shape.sweep(p0, p1), None, "{shape:?} {p0:?} {p1:?}");
+            } else if shape.sweep(p0, p1).is_none() {
+                near_misses += 1;
+            }
+            // The bounds are not too tight: a path straight in along an axis that just touches
+            // the shape's outermost point on that side (an end sphere's pole) hits, at its end,
+            // and so overlaps the bounds.
+            let ends = match shape {
+                Shape::Sphere { center, .. } => [center, center],
+                Shape::Capsule { a, b, .. } => [a, b],
+            };
+            for axis in 0..3 {
+                for sign in [-1_i32, 1] {
+                    let key = |p: &Vec3| i64::from(sign) * p.wide()[axis];
+                    let end = *ends.iter().max_by_key(|p| key(p)).unwrap();
+                    let unit = |k: i32| match axis {
+                        0 => v(k, 0, 0),
+                        1 => v(0, k, 0),
+                        _ => v(0, 0, k),
+                    };
+                    let pole = end + unit(sign * radius);
+                    let from = pole + unit(sign * 500);
+                    let seg = Aabb::new(from, pole);
+                    assert!(shape.sweep(from, pole).is_some(), "{shape:?} {pole:?}");
+                    assert!(shape.bounds().overlaps(&seg), "{shape:?} {pole:?}");
+                }
+            }
+        }
+        assert!(near_misses > 1_000, "{near_misses}");
     }
 
     #[test]

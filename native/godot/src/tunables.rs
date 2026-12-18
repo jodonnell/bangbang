@@ -154,6 +154,8 @@ tunables! {
         props_throw_min_speed_mm_s: i64 = (props.throw_min_speed_mm_s);
         props_throw_max_speed_mm_s: i64 = (props.throw_max_speed_mm_s);
         props_punch_min_speed_mm_s: i64 = (props.punch_min_speed_mm_s);
+        props_deflect_min_speed_mm_s: i64 = (props.deflect_min_speed_mm_s);
+        props_deflect_speed_permille: i64 = (props.deflect_speed_permille);
         props_gravity_mm_s2: i64 = (props.gravity_mm_s2);
         props_restitution_permille: i64 = (props.restitution_permille);
         props_friction_permille: i64 = (props.friction_permille);

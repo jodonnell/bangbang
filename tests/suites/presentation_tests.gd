@@ -168,7 +168,7 @@ func _at_start() -> void:
 	for i in _world.enemy_count():
 		_check(not _world.enemy_view_info(i)["glint_shown"], "no glint (%d)" % i)
 	var sound := _world.sound_info()
-	_check(sound["warmed"] == 14 and sound["played"] == 0, "every sound played once, silently, while warming")
+	_check(sound["warmed"] == 15 and sound["played"] == 0, "every sound played once, silently, while warming")
 	_check(sound["world_voices"] == 16 and sound["player_voices"] == 6, "the voice pools")
 
 

@@ -33,6 +33,9 @@ func run() -> void:
 	await _load()
 	await _bot_playthrough()
 	_unload()
+	await _load()
+	await _deflect()
+	_unload()
 
 
 func _load() -> void:
@@ -66,8 +69,8 @@ func _tunables() -> void:
 	_check(fresh.enemy_telegraph_us == 700000 and fresh.flow_start_radius_mm == 100, "spot checks: telegraph, start")
 	var base := fresh.core_hash()
 	var names := GameTunables.core_property_names()
-	# WorldTunables' leaves: time 11, world and body 10, props 27, guns 3 x 9, enemies 20, flow 3.
-	_check(names.size() == 98, "every core field has a property (%d)" % names.size())
+	# WorldTunables' leaves: time 11, world and body 10, props 29, guns 3 x 9, enemies 20, flow 3.
+	_check(names.size() == 100, "every core field has a property (%d)" % names.size())
 	var hashes := {}
 	var reaching := 0
 	for name: String in names:
@@ -415,6 +418,47 @@ func _rate_limit() -> void:
 	_world.want_pulse(1, "near_miss")
 	await _frames(1)
 	_check(_world.haptic_total() == total + 2, "and goes 100 ms later")
+
+
+## A bat swung back and forth ahead of the head, towards the first enemy, sends one of its bullets
+## back: the event, the knock on the Player bus and the swinging hand's pulse, once each.
+func _deflect() -> void:
+	var bat := -1
+	for i in _world.prop_count():
+		if _world.prop_info(i)["kind"] == "bat":
+			bat = i
+	_check(bat >= 0, "the table has a bat")
+	var at: Vector3 = _world.prop_info(bat)["position"]
+	_pose(AIM_HAND, Basis.IDENTITY, false, false, _world.start_object_view().position, false)
+	await _frames(1)
+	_pose(AIM_HAND, Basis.IDENTITY, false, false, _world.start_object_view().position, true)
+	await _frames(1)
+	_pose(at, Basis.IDENTITY, false, false, _waving(), false)
+	await _frames(1)
+	_pose(at, Basis.IDENTITY, true, false, _waving(), false)
+	await _frames(1)
+	_check(_world.prop_info(bat)["state"] == "held_right", "the right hand holds the bat")
+	var sounds: Dictionary = _world.sound_info()["counts"]
+	_check(_hapt("deflect", "right") == 0 and int(sounds["deflect"]) == 0, "nothing deflected yet")
+	# Held upright, its tip above the eyes, 6 m/s between 35 and 75 cm ahead.
+	var upright := Basis(Vector3.RIGHT, PI / 2)
+	var frames := 0
+	while _world.event_count("BulletDeflected") == 0 and _world.phase() == "playing" and frames < 3000:
+		var head: Vector3 = _world.enemy_info(0)["head"]
+		var toward := Vector3(head.x - HEAD.x, 0, head.z - HEAD.z).normalized()
+		var ahead := 0.35 + 0.05 * absf(float(frames % 16) - 8.0)
+		_pose(HEAD + toward * ahead + Vector3(0, -0.45, 0), upright, true, false, _waving(), false)
+		await _frames(1)
+		frames += 1
+	_check(_world.event_count("BulletDeflected") == 1, "the swung bat deflects a bullet (%d frames)" % frames)
+	_check(_world.event_count("PlayerKilled") == 0, "before any hits the player")
+	_check(_hapt("deflect", "right") == 1 and _hapt("deflect", "left") == 0, "a pulse in the hand that swung")
+	var sound := _world.sound_info()
+	_check(int((sound["counts"] as Dictionary)["deflect"]) == 1, "one knock")
+	_check(sound["last"] == "deflect" and sound["last_bus"] == "Player", "on the Player bus (%s)" % sound)
+	var off: float = (sound["last_at"] as Vector3).distance_to(HEAD)
+	_check(off < 1.2, "where the bullet met the bat (%.2f m from the eyes)" % off)
+	_rig.script_poses([])
 
 
 func _bot_playthrough() -> void:

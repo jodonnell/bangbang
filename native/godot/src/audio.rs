@@ -69,6 +69,7 @@ pub(crate) enum Sound {
     EnemyShotgun,
     Click,
     Throw,
+    Deflect,
     Tick,
     Ratchet,
     Burst,
@@ -79,7 +80,7 @@ pub(crate) enum Sound {
 }
 
 impl Sound {
-    pub(crate) const ALL: [Self; 14] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::GunPistol,
         Self::GunShotgun,
         Self::GunSmg,
@@ -87,6 +88,7 @@ impl Sound {
         Self::EnemyShotgun,
         Self::Click,
         Self::Throw,
+        Self::Deflect,
         Self::Tick,
         Self::Ratchet,
         Self::Burst,
@@ -110,6 +112,7 @@ impl Sound {
             Self::EnemyShotgun => "enemy_shotgun",
             Self::Click => "click",
             Self::Throw => "throw",
+            Self::Deflect => "deflect",
             Self::Tick => "tick",
             Self::Ratchet => "ratchet",
             Self::Burst => "burst",
@@ -138,9 +141,12 @@ impl Sound {
             | Self::Ratchet
             | Self::Burst
             | Self::Whizz => Bus::World,
-            Self::GunPistol | Self::GunShotgun | Self::GunSmg | Self::Click | Self::Throw => {
-                Bus::Player
-            }
+            Self::GunPistol
+            | Self::GunShotgun
+            | Self::GunSmg
+            | Self::Click
+            | Self::Throw
+            | Self::Deflect => Bus::Player,
             Self::Start | Self::Death | Self::Win => Bus::Ui,
         }
     }
