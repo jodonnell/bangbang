@@ -225,6 +225,9 @@ pub enum PropState {
     Thrown(Flight),
     /// Dropped, bounced or knocked away: flying, harmless.
     Falling(Flight),
+    /// An enemy's gun, in the enemy slot's hand: it follows the enemy, and nobody can take it
+    /// until the enemy drops it.
+    Carried { enemy: usize },
 }
 
 /// One prop.
@@ -288,10 +291,13 @@ impl Prop {
         self.pos + self.axis.scale(s.half_length_mm.into(), DIR_ONE.into())
     }
 
-    /// Whether a hand can take it: anything not already in a hand.
+    /// Whether a hand can take it: anything not already in a hand (or an enemy's).
     #[must_use]
     pub fn is_free(&self) -> bool {
-        !matches!(self.state, PropState::Held { .. })
+        !matches!(
+            self.state,
+            PropState::Held { .. } | PropState::Carried { .. }
+        )
     }
 
     /// Its flight, and whether it is lethal (thrown), if it is flying.
@@ -300,7 +306,7 @@ impl Prop {
         match self.state {
             PropState::Thrown(f) => Some((f, true)),
             PropState::Falling(f) => Some((f, false)),
-            PropState::Resting | PropState::Held { .. } => None,
+            PropState::Resting | PropState::Held { .. } | PropState::Carried { .. } => None,
         }
     }
 }

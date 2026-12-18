@@ -1,31 +1,51 @@
-//! The world: world time, bullets, props and guns, the player's hands, the level and (for now)
-//! one turret, stepped once per physics tick from the player's poses.
+//! The world: world time, bullets, props and guns, the player's hands, the enemies and the
+//! level's flow, stepped once per physics tick from the player's poses.
 //!
 //! [`World::step`] writes the tick's events into a buffer the caller owns and reuses, and nothing
-//! in a step allocates: the 120 Hz no-dropped-frames rule.
+//! in a step allocates (nor does [`World::restart`]): the 120 Hz no-dropped-frames rule.
+//!
+//! **The flow.** A level with a start object begins in [`Phase::Start`]: the room runs (the
+//! player can pick things up) but no enemy comes. A grip press on the start object starts the
+//! level ([`Phase::Playing`]); the first wave comes `first_wave_delay_us` of world time later,
+//! and each next wave `wave_delay_us` after the last of the previous one dies. All dead is
+//! [`Phase::Won`]; an enemy bullet or punch on the head or torso is [`Phase::Dead`]. Won and Dead
+//! freeze the world (nothing advances); a grip press on the start object then restarts the whole
+//! level (the default decision) and starts it again at once. A level without a start object (a
+//! test sandbox) plays at once and can't be lost: hits on the player are reported, not lethal.
 //!
 //! A step runs in three phases:
 //!
 //! 1. **Real time, at the tick's starting world time.** The hands move to their new poses; grips
-//!    grab and release (throws); held props follow their hands; triggers fire or click; hands and
-//!    held props punch. Anything that counts as an action (a shot, a throw, a punch) is noted.
+//!    grab and release (throws) or press the start object; held props follow their hands;
+//!    triggers fire or click; hands and held props punch. Anything that counts as an action (a
+//!    shot, a throw, a punch) is noted.
 //! 2. **The clock.** World time advances by `tick × scale`, with a burst for this tick's actions.
 //! 3. **World time.** Bullets fly (against walls, the player, held props and foes); thrown and
 //!    falling props fly, bounce, land, hit foes or are caught; the SMG fires the rest of its
-//!    burst as it comes due (each round buys a burst on the next tick); the turret fires.
+//!    burst as it comes due (each round buys a burst on the next tick); the turret fixture fires;
+//!    enemies of the current wave come in, walk, aim, fire and strike; then the wave and the level
+//!    are checked for their end. Enemies move after the bullets, so a bullet in flight is swept
+//!    against where its targets stood at the end of the last tick (a tick's walk, ~12 mm at full
+//!    speed, a fraction of a head).
 //!
 //! Per-tick cost, beyond M1a's bullets (512 slots, each swept against the walls and up to
 //! [`MAX_TARGETS`] targets): the props (at most [`MAX_PROPS`]) are scanned twice (grab search for a
 //! pressing hand, flight for the flying ones); a flying prop sweeps against the walls, two hands
-//! and the foes; punches sweep two probes per hand against the foes. With the test room that is a
-//! few hundred integer sweeps a tick at worst, well under the bullets' cost.
+//! and the live foes (two shapes per enemy); punches sweep two probes per hand against them. The
+//! enemies (at most [`MAX_ACTIVE_ENEMIES`] alive) each do a few timer compares and one position
+//! interpolation a tick, a re-plan (a direction, maybe a new leg) every `replan_us` of world time,
+//! staggered, and a shot's spawn when they fire. The wave check walks the [`MAX_ENEMIES`] slots.
 
 use std::hash::{Hash, Hasher};
 
 use crate::bullet::{Bullet, BulletHit, BulletPool, Struck, Target, Team, MAX_BULLETS};
 use crate::clock::{Poses, TimeTunables, WorldClock};
-use crate::fixed::{Frame, Vec3};
-use crate::level::LevelDesc;
+use crate::enemy::{
+    aim_frame, Act, Enemy, EnemyState, EnemyTunables, MAX_ACTIVE_ENEMIES, MAX_ENEMIES,
+    MAX_ENEMY_STEPS,
+};
+use crate::fixed::{Frame, Vec3, DIR_ONE};
+use crate::level::{FlowTunables, LevelDesc};
 use crate::prop::{
     bounce, nearest_in_reach, release_spin, Flight, Hand, Prop, PropShape, PropState, PropTunables,
     Reach, MAX_PROPS,
@@ -37,24 +57,40 @@ use crate::weapon::{
 
 /// The most turret shots one tick fires; a backlog past that (from a tiny period) is dropped.
 pub const MAX_SHOTS_PER_TICK: usize = 8;
-/// How many foes (things the player kills) there can be: for now, the turret.
-pub const MAX_FOES: usize = 1;
-/// The most targets bullets are swept against: the player's head and torso, a held prop per hand
-/// and the foes.
-pub const MAX_TARGETS: usize = 2 + 2 + MAX_FOES;
+/// How many foes (things the player kills) there can be: the turret fixture and the enemies.
+pub const MAX_FOES: usize = 1 + MAX_ENEMIES;
+/// The most foes alive at once: the turret and the active enemies.
+const MAX_LIVE_FOES: usize = 1 + MAX_ACTIVE_ENEMIES;
+/// The most targets bullets are swept against: the player's head and torso, a held prop per hand,
+/// the turret, and each active enemy's head and torso.
+pub const MAX_TARGETS: usize = 2 + 2 + 1 + 2 * MAX_ACTIVE_ENEMIES;
 /// The most events one hand's actions write in a tick: a grab or a release, a shot or a click,
-/// one refusal per pellet, a punch per foe, and the late rounds of a burst (each a shot plus, per
-/// pellet, a hit or a refusal).
-const EVENTS_PER_HAND: usize = 1 + 1 + MAX_PELLETS + MAX_FOES + (MAX_BURST - 1) * (1 + MAX_PELLETS);
+/// one refusal per pellet, a punch per live foe, and the late rounds of a burst (each a shot plus,
+/// per pellet, a hit or a refusal).
+const EVENTS_PER_HAND: usize =
+    1 + 1 + MAX_PELLETS + MAX_LIVE_FOES + (MAX_BURST - 1) * (1 + MAX_PELLETS);
+/// The most events one enemy writes in a tick: its spawn, then per transition at most a shot and,
+/// per pellet, a hit or a refusal (other transitions write one event or none).
+const EVENTS_PER_ENEMY: usize = 1 + MAX_ENEMY_STEPS * (1 + MAX_PELLETS);
+/// The flow's events in one tick: a restart, the start, a wave cleared and the win.
+const FLOW_EVENTS: usize = 4;
 /// The most events one step can write:
 ///
 /// - every live bullet hitting something (bullets fired in phase 1 are among them),
 /// - each turret shot fired and hitting, or refused,
 /// - both hands' events,
 /// - one event per prop (caught, bounced, landed or hitting a foe),
-/// - each foe destroyed, once.
-pub const MAX_EVENTS_PER_TICK: usize =
-    MAX_BULLETS + 2 * MAX_SHOTS_PER_TICK + 2 * EVENTS_PER_HAND + MAX_PROPS + MAX_FOES;
+/// - each foe killed, once,
+/// - each active enemy's events (spawns are capped by the active cap),
+/// - the player's death, once, and the flow's events.
+pub const MAX_EVENTS_PER_TICK: usize = MAX_BULLETS
+    + 2 * MAX_SHOTS_PER_TICK
+    + 2 * EVENTS_PER_HAND
+    + MAX_PROPS
+    + MAX_FOES
+    + MAX_ACTIVE_ENEMIES * EVENTS_PER_ENEMY
+    + 1
+    + FLOW_EVENTS;
 
 /// The player's hittable body, hung from the eyes. Hands can't be hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -96,6 +132,8 @@ pub struct WorldTunables {
     pub body: PlayerBody,
     pub props: PropTunables,
     pub guns: WeaponTunables,
+    pub enemies: EnemyTunables,
+    pub flow: FlowTunables,
 }
 
 impl Default for WorldTunables {
@@ -111,6 +149,8 @@ impl Default for WorldTunables {
             body: PlayerBody::default(),
             props: PropTunables::default(),
             guns: WeaponTunables::default(),
+            enemies: EnemyTunables::default(),
+            flow: FlowTunables::default(),
         }
     }
 }
@@ -152,28 +192,81 @@ pub struct TickInput {
     pub action: bool,
 }
 
-/// The part of the player a bullet hit.
+/// The part of the player a bullet or punch hit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BodyPart {
     Head,
     Torso,
 }
 
-/// Something the player can kill. Milestone 3 adds enemies.
+/// Where the level's flow is.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Phase {
+    /// Waiting for the player to grab the start object. The room runs; no enemy comes.
+    #[default]
+    Start,
+    /// The waves are on.
+    Playing,
+    /// Every enemy is dead. Frozen until restarted.
+    Won,
+    /// The player was killed. Frozen until restarted.
+    Dead,
+}
+
+/// Something the player can kill: the turret fixture or an enemy (by slot).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Foe {
     Turret,
+    Enemy(usize),
 }
 
 impl Foe {
-    pub const ALL: [Self; MAX_FOES] = [Self::Turret];
-
     #[must_use]
     pub fn index(self) -> usize {
         match self {
             Self::Turret => 0,
+            Self::Enemy(i) => 1 + i,
         }
     }
+
+    /// The foe with this [`Foe::index`].
+    #[must_use]
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            0 => Self::Turret,
+            i => Self::Enemy(i - 1),
+        }
+    }
+}
+
+/// What killed an enemy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KillCause {
+    Shot,
+    Thrown,
+    Punched,
+}
+
+/// An enemy's death, with what the view needs to shatter it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Kill {
+    pub enemy: usize,
+    pub cause: KillCause,
+    /// Its feet and facing (length [`DIR_ONE`]) when it died.
+    pub pos: Vec3,
+    pub facing: Vec3,
+    /// Where it was hit, and the hit's velocity (mm/s): the shatter's push.
+    pub at: Vec3,
+    pub impulse: Vec3,
+    /// The gun it dropped (now falling), if it had one.
+    pub gun: Option<usize>,
+}
+
+/// What killed the player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DeathCause {
+    Shot { bullet: usize, part: BodyPart },
+    Struck { enemy: usize, part: BodyPart },
 }
 
 /// What a bullet target is.
@@ -221,7 +314,7 @@ pub enum Event {
     TargetHitByProp { prop: usize, target: Foe, at: Vec3 },
     /// A hand, or the prop it holds, hit a foe fast enough.
     TargetPunched { hand: Hand, target: Foe, at: Vec3 },
-    /// A foe was killed (shot, hit by a thrown prop or punched). Once per foe.
+    /// The turret was destroyed (shot, hit by a thrown prop or punched). Once.
     TargetDestroyed { target: Foe },
     /// A hand took a prop with a grip press.
     Grabbed { hand: Hand, prop: usize },
@@ -239,6 +332,30 @@ pub enum Event {
     PropBounced { prop: usize, at: Vec3 },
     /// A flying prop came to rest.
     PropLanded { prop: usize, at: Vec3 },
+    /// The start object was grabbed: the level is on.
+    LevelStarted,
+    /// The whole level was reset (from Won or Dead, by grabbing the start object).
+    Restarted,
+    /// An enemy came in at its doorway.
+    EnemySpawned { enemy: usize },
+    /// An enemy raised its arm: it fires at `fire_at_us` (world time). The telegraph.
+    EnemyAiming { enemy: usize, fire_at_us: i64 },
+    /// An enemy fired its gun (all its pellets).
+    EnemyFired { enemy: usize, prop: usize },
+    /// An enemy's gun ran dry: it dropped it, and charges.
+    EnemyDisarmed { enemy: usize, prop: usize },
+    /// A brawler started winding up a punch that lands at `strike_at_us`.
+    EnemyWindup { enemy: usize, strike_at_us: i64 },
+    /// A brawler's punch landed (on the player or on air).
+    EnemyStruck { enemy: usize },
+    /// An enemy died. Once per enemy.
+    EnemyKilled(Kill),
+    /// The player died: the world is frozen until restarted.
+    PlayerKilled { cause: DeathCause },
+    /// The last enemy of a wave died.
+    WaveCleared { wave: u8 },
+    /// The last enemy of the level died: the world is frozen until restarted.
+    LevelWon,
 }
 
 /// One hand's state between ticks.
@@ -272,8 +389,17 @@ pub struct World {
     /// The player's eyes this tick.
     eyes: Vec3,
     props: Box<[Prop]>,
+    /// How many of `props` are the level's (the rest are the enemies' guns).
+    level_props: usize,
     hands: [HandState; 2],
-    foe_alive: [bool; MAX_FOES],
+    turret_alive: bool,
+    /// Slot `i` is the level's enemy `i`; the first `enemy_count` are in use.
+    enemies: [Enemy; MAX_ENEMIES],
+    enemy_count: usize,
+    phase: Phase,
+    /// The current wave, and the world time its enemies' delays count from.
+    wave: u8,
+    wave_at_us: i64,
     /// What bullets can hit this tick: the first `target_count` entries.
     targets: [Target; MAX_TARGETS],
     target_ids: [TargetId; MAX_TARGETS],
@@ -282,34 +408,40 @@ pub struct World {
     carried_action: bool,
 }
 
+/// A placeholder bullet target, for unused slots.
+const NO_TARGET: Target = Target {
+    shape: Shape::Sphere {
+        center: Vec3::ZERO,
+        radius: 0,
+    },
+    team: Team::Player,
+};
+
 impl World {
-    /// A world for `level`. Its first [`MAX_PROPS`] props are placed, guns full.
+    /// A world for `level`, in its starting state (see [`World::restart`]). It takes the level's
+    /// first [`MAX_ENEMIES`] enemies, a gun prop for each armed one, and as many of the level's
+    /// props as fit beside those in [`MAX_PROPS`]. The only allocations it ever makes.
     #[must_use]
     pub fn new(level: LevelDesc, tunables: WorldTunables) -> Self {
+        let guns = tunables.guns.sanitized();
         let tunables = WorldTunables {
             turret_period_us: tunables.turret_period_us.max(1_000),
-            guns: tunables.guns.sanitized(),
+            guns,
+            enemies: tunables.enemies.sanitized(&guns),
             ..tunables
         };
-        let props = level
-            .props
+        let enemy_count = level.enemies.len().min(MAX_ENEMIES);
+        let enemy_guns = level.enemies[..enemy_count]
             .iter()
-            .take(MAX_PROPS)
-            .map(|spot| {
-                let gun = spot
-                    .kind
-                    .gun()
-                    .map_or(Gun::default(), |g| Gun::new(tunables.guns.stats(g)));
-                Prop::resting(spot.kind, spot.pos, spot.axis, gun)
-            })
-            .collect();
-        let body = Target {
-            shape: Shape::Sphere {
-                center: Vec3::ZERO,
-                radius: 0,
-            },
-            team: Team::Player,
-        };
+            .filter(|e| e.kind.gun().is_some())
+            .count();
+        let level_props = level.props.len().min(MAX_PROPS - enemy_guns);
+        let placeholder = Prop::resting(
+            crate::prop::PropKind::Mug,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Gun::default(),
+        );
         let mut world = Self {
             clock: WorldClock::new(tunables.time),
             bullets: BulletPool::new(
@@ -317,21 +449,78 @@ impl World {
                 tunables.bullet_radius_mm,
                 tunables.bullet_lifetime_us.into(),
             ),
-            next_shot_us: tunables.turret_period_us.into(),
+            next_shot_us: 0,
             real_us: 0,
             eyes: Vec3::ZERO,
-            props,
+            props: vec![placeholder; level_props + enemy_guns].into_boxed_slice(),
+            level_props,
             hands: [HandState::default(); 2],
-            foe_alive: [true; MAX_FOES],
-            targets: [body; MAX_TARGETS],
+            turret_alive: false,
+            enemies: [Enemy::default(); MAX_ENEMIES],
+            enemy_count,
+            phase: Phase::Start,
+            wave: 0,
+            wave_at_us: 0,
+            targets: [NO_TARGET; MAX_TARGETS],
             target_ids: [TargetId::Body(BodyPart::Head); MAX_TARGETS],
             target_count: 0,
             carried_action: false,
             tunables,
             level,
         };
-        world.rebuild_targets();
+        world.restart();
         world
+    }
+
+    /// Resets the whole level to its starting state, in place and without allocating: the same
+    /// state as a new world for the same level and tunables (`==` and [`World::digest`] agree).
+    /// A level with a start object is back in [`Phase::Start`]; a sandbox plays at once.
+    pub fn restart(&mut self) {
+        let t = self.tunables;
+        self.clock = WorldClock::new(t.time);
+        self.bullets.clear();
+        self.next_shot_us = t.turret_period_us.into();
+        self.real_us = 0;
+        self.eyes = Vec3::ZERO;
+        let full = |kind: crate::prop::PropKind| {
+            kind.gun()
+                .map_or(Gun::default(), |g| Gun::new(t.guns.stats(g)))
+        };
+        for (p, spot) in self.props.iter_mut().zip(&self.level.props) {
+            *p = Prop::resting(spot.kind, spot.pos, spot.axis, full(spot.kind));
+        }
+        // Each armed enemy's gun, after the level's props, in its hand.
+        let mut next_gun = self.level_props;
+        for i in 0..MAX_ENEMIES {
+            let Some(spawn) = self.level.enemies.get(i).filter(|_| i < self.enemy_count) else {
+                self.enemies[i] = Enemy::default();
+                continue;
+            };
+            let doorway = self.level.doorway_of(spawn);
+            let mut gun = None;
+            if let Some(kind) = spawn.kind.gun() {
+                let mut p = Prop::resting(kind, doorway, Vec3::new(0, 0, 1), full(kind));
+                p.state = PropState::Carried { enemy: i };
+                self.props[next_gun] = p;
+                gun = Some(next_gun);
+                next_gun += 1;
+            }
+            self.enemies[i] = Enemy::waiting(spawn.kind, gun, doorway);
+        }
+        self.hands = [HandState::default(); 2];
+        self.turret_alive = self.level.turret.is_some();
+        self.wave = 0;
+        if self.level.start.is_some() {
+            self.phase = Phase::Start;
+            self.wave_at_us = i64::MAX;
+        } else {
+            self.phase = Phase::Playing;
+            self.wave_at_us = t.flow.first_wave_delay_us.into();
+        }
+        self.targets = [NO_TARGET; MAX_TARGETS];
+        self.target_ids = [TargetId::Body(BodyPart::Head); MAX_TARGETS];
+        self.carried_action = false;
+        self.rebuild_targets();
     }
 
     /// An event buffer big enough that [`World::step`] never grows it.
@@ -343,6 +532,13 @@ impl World {
     /// One physics tick. Clears `events`, then fills it with what happened.
     pub fn step(&mut self, input: &TickInput, events: &mut Vec<Event>) {
         events.clear();
+        if matches!(self.phase, Phase::Won | Phase::Dead) {
+            if !self.restart_pressed(input) {
+                return;
+            }
+            self.restart();
+            events.push(Event::Restarted);
+        }
         self.real_us += i64::from(input.tick_us);
         let start = self.clock.now_us();
         self.eyes = input.poses.eyes;
@@ -355,7 +551,7 @@ impl World {
         // Held props first, so a release throws from where the hand is now.
         self.place_held_props();
         for hand in Hand::ALL {
-            action |= self.grip(hand, input.hands[hand.index()].grip, events);
+            action |= self.grip(hand, input.hands[hand.index()].grip, start, events);
         }
         for hand in Hand::ALL {
             action |= self.trigger(hand, input.hands[hand.index()].trigger, start, events);
@@ -371,18 +567,20 @@ impl World {
 
         // Phase 3: world time.
         self.rebuild_targets();
-        let mut shot = [false; MAX_FOES];
+        let mut hits = Hits::default();
         let (boxes, targets) = (&self.level.boxes, &self.targets[..self.target_count]);
         let ids = &self.target_ids;
         self.bullets.step(dt, boxes, targets, |hit| {
-            events.push(bullet_event(hit, ids, &mut shot));
+            events.push(bullet_event(hit, ids, &mut hits));
         });
-        self.destroy_shot(shot, events);
+        self.apply_hits(&hits, events);
         self.fly_props(dt, events);
         for hand in Hand::ALL {
             self.fire_due_rounds(hand, now, events);
         }
         self.fire_turret(now, events);
+        self.run_enemies(start, now, events);
+        self.run_flow(now, events);
     }
 
     /// World µs since the start.
@@ -408,7 +606,7 @@ impl World {
         self.bullets.live()
     }
 
-    /// Every prop, by index (the index events use).
+    /// Every prop, by index (the index events use): the level's, then the enemies' guns.
     #[must_use]
     pub fn props(&self) -> &[Prop] {
         &self.props
@@ -419,9 +617,36 @@ impl World {
         &self.hands[hand.index()]
     }
 
+    /// The enemies, by slot (slot `i` is the level's enemy `i`).
+    #[must_use]
+    pub fn enemies(&self) -> &[Enemy] {
+        &self.enemies[..self.enemy_count]
+    }
+
+    /// Whether a foe is alive and in the level (an enemy not yet come in is not).
     #[must_use]
     pub fn foe_alive(&self, foe: Foe) -> bool {
-        self.foe_alive[foe.index()]
+        match foe {
+            Foe::Turret => self.turret_alive,
+            Foe::Enemy(i) => i < self.enemy_count && self.enemies[i].is_active(),
+        }
+    }
+
+    #[must_use]
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    /// The current wave, and the world time its enemies' delays count from.
+    #[must_use]
+    pub fn wave(&self) -> (u8, i64) {
+        (self.wave, self.wave_at_us)
+    }
+
+    /// The start object's centre while it can be grabbed (in every phase but Playing).
+    #[must_use]
+    pub fn start_object(&self) -> Option<Vec3> {
+        self.level.start.filter(|_| self.phase != Phase::Playing)
     }
 
     #[must_use]
@@ -450,11 +675,48 @@ impl World {
         self.eyes.hash(&mut h);
         self.props.hash(&mut h);
         self.hands.hash(&mut h);
-        self.foe_alive.hash(&mut h);
+        self.turret_alive.hash(&mut h);
+        self.enemies.hash(&mut h);
+        self.phase.hash(&mut h);
+        self.wave.hash(&mut h);
+        self.wave_at_us.hash(&mut h);
         self.targets[..self.target_count].hash(&mut h);
         self.target_ids[..self.target_count].hash(&mut h);
         self.carried_action.hash(&mut h);
         h.finish()
+    }
+
+    /// In Won or Dead: notes the grip buttons and says whether a hand just pressed its grip on
+    /// the start object.
+    fn restart_pressed(&mut self, input: &TickInput) -> bool {
+        let mut pressed = false;
+        for hand in Hand::ALL {
+            let down = input.hands[hand.index()].grip;
+            let was = std::mem::replace(&mut self.hands[hand.index()].grip, down);
+            let pos = match hand {
+                Hand::Left => input.poses.left_hand,
+                Hand::Right => input.poses.right_hand,
+            };
+            pressed |= !was && down && self.start_in_reach(pos);
+        }
+        pressed
+    }
+
+    /// Whether a hand at `pos` can grab the start object.
+    fn start_in_reach(&self, pos: Vec3) -> bool {
+        let Some(start) = self.start_object() else {
+            return false;
+        };
+        let reach = self.tunables.flow.start_radius_mm + self.tunables.props.reach_mm;
+        (pos - start).length() <= reach
+    }
+
+    /// The start object was grabbed at world time `now_us`: the level is on.
+    fn begin(&mut self, now_us: i64, events: &mut Vec<Event>) {
+        self.phase = Phase::Playing;
+        self.wave = 0;
+        self.wave_at_us = now_us + i64::from(self.tunables.flow.first_wave_delay_us);
+        events.push(Event::LevelStarted);
     }
 
     /// Moves a hand to this tick's pose and records it for its velocity.
@@ -470,15 +732,20 @@ impl World {
         hs.tracker.push(real_us, pos);
     }
 
-    /// Grabs on a grip press, releases on a grip release. Returns whether that was an action (a
-    /// throw).
-    fn grip(&mut self, hand: Hand, down: bool, events: &mut Vec<Event>) -> bool {
+    /// Grabs on a grip press (or starts the level, on the start object), releases on a grip
+    /// release. Returns whether that was an action (a throw).
+    fn grip(&mut self, hand: Hand, down: bool, now_us: i64, events: &mut Vec<Event>) -> bool {
         let hs = &mut self.hands[hand.index()];
         let was = std::mem::replace(&mut hs.grip, down);
         match (was, down, hs.held) {
             (false, true, None) => {
+                let pos = hs.frame.pos;
+                if self.phase == Phase::Start && self.start_in_reach(pos) {
+                    self.begin(now_us, events);
+                    return false;
+                }
                 let reach = Reach {
-                    pos: hs.frame.pos,
+                    pos,
                     reach_mm: self.tunables.props.reach_mm,
                 };
                 if let Some(prop) = nearest_in_reach(&self.props, reach, &self.tunables.props) {
@@ -599,19 +866,32 @@ impl World {
         let mut velocities = [Vec3::ZERO; MAX_PELLETS];
         let n = round_velocities(stats, &frame, &mut velocities);
         events.push(Event::GunFired { hand, prop });
-        let mut shot = [false; MAX_FOES];
+        self.spawn_round(from, &velocities[..n], Team::Player, late_us, events);
+    }
+
+    /// Spawns one round's bullets from `from`, flown for `late_us` already; reports each one's hit
+    /// or refusal, and applies the hits.
+    fn spawn_round(
+        &mut self,
+        from: Vec3,
+        velocities: &[Vec3],
+        team: Team,
+        late_us: i64,
+        events: &mut Vec<Event>,
+    ) {
+        let mut hits = Hits::default();
         let (boxes, targets) = (&self.level.boxes, &self.targets[..self.target_count]);
-        for v in &velocities[..n] {
-            match self.bullets.spawn(from, *v, Team::Player) {
+        for v in velocities {
+            match self.bullets.spawn(from, *v, team) {
                 Ok(slot) => {
                     if let Some(hit) = self.bullets.advance(slot, late_us, boxes, targets) {
-                        events.push(bullet_event(hit, &self.target_ids, &mut shot));
+                        events.push(bullet_event(hit, &self.target_ids, &mut hits));
                     }
                 }
                 Err(_) => events.push(Event::BulletRefused),
             }
         }
-        self.destroy_shot(shot, events);
+        self.apply_hits(&hits, events);
     }
 
     /// Fires the rounds of an SMG burst that came due by `now_us`.
@@ -640,21 +920,28 @@ impl World {
             _ => (now, now, *t.shape(self.props[p].kind)),
         });
         self.hands[hand.index()].prev_tip = tip;
-        if hs.tracker.velocity(t.punch_window_us).length() < t.punch_min_speed_mm_s {
+        let velocity = hs.tracker.velocity(t.punch_window_us);
+        if velocity.length() < t.punch_min_speed_mm_s {
             return false;
         }
         let mut hit = false;
-        for foe in Foe::ALL {
-            if !self.foe_alive[foe.index()] {
+        for f in 0..MAX_FOES {
+            let foe = Foe::from_index(f);
+            if !self.foe_alive(foe) {
                 continue;
             }
-            let shape = self.foe_shape(foe);
             let fist = (hs.prev_pos, hs.frame.pos, t.fist_radius_mm);
             let held = tip_path.map(|(a, b, s)| (a, b, s.radius_mm));
-            let contact = [Some(fist), held]
+            let contact = self
+                .foe_shapes(foe)
                 .into_iter()
                 .flatten()
-                .filter_map(|(a, b, r)| Some((shape.grown(r).sweep(a, b)?, a, b)))
+                .flat_map(|shape| {
+                    [Some(fist), held]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(move |(a, b, r)| Some((shape.grown(r).sweep(a, b)?, a, b)))
+                })
                 .min_by_key(|c| c.0);
             if let Some((f, a, b)) = contact {
                 let at = Vec3::lerp(a, b, f.into(), SWEEP_ONE.into());
@@ -663,7 +950,7 @@ impl World {
                     target: foe,
                     at,
                 });
-                self.destroy(foe, events);
+                self.kill(foe, KillCause::Punched, at, velocity, events);
                 hit = true;
             }
         }
@@ -717,7 +1004,8 @@ impl World {
                         target: foe,
                         at,
                     });
-                    self.destroy(foe, events);
+                    let v = f.velocity_at(contact_age, t.gravity_mm_s2);
+                    self.kill(foe, KillCause::Thrown, at, v, events);
                     // It drops from where it hit, harmless.
                     self.props[i].state = PropState::Falling(Flight {
                         origin: at,
@@ -761,12 +1049,17 @@ impl World {
                 let at = Vec3::lerp(p0, p1, f.into(), SWEEP_ONE.into());
                 ((p1 - p0).dot(face_normal(&grown, at)) < 0).then_some((f, PropContact::Wall(i)))
             });
-            let foes = Foe::ALL
-                .into_iter()
-                .filter(|f| lethal && self.foe_alive[f.index()])
-                .filter_map(|f| {
-                    let s = self.foe_shape(f).grown(shape.bounding_radius());
-                    Some((s.sweep(p0, p1)?, PropContact::Foe(f)))
+            let foes = (0..MAX_FOES)
+                .map(Foe::from_index)
+                .filter(|&f| lethal && self.foe_alive(f))
+                .flat_map(|f| {
+                    self.foe_shapes(f)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(move |s| {
+                            let s = s.grown(shape.bounding_radius());
+                            Some((s.sweep(p0, p1)?, PropContact::Foe(f)))
+                        })
                 });
             let first =
                 hands
@@ -821,33 +1114,106 @@ impl World {
         events.push(Event::PropBounced { prop: i, at });
     }
 
-    /// Kills each live foe that a bullet hit.
-    fn destroy_shot(&mut self, shot: [bool; MAX_FOES], events: &mut Vec<Event>) {
-        for foe in Foe::ALL {
-            if shot[foe.index()] {
-                self.destroy(foe, events);
+    /// Kills each foe a bullet hit, and the player if a bullet hit them.
+    fn apply_hits(&mut self, hits: &Hits, events: &mut Vec<Event>) {
+        for (f, hit) in hits.foes.iter().enumerate() {
+            if let Some((at, impulse)) = *hit {
+                self.kill(Foe::from_index(f), KillCause::Shot, at, impulse, events);
             }
         }
-    }
-
-    /// Kills a foe if it is alive, and stops bullets and props hitting it.
-    fn destroy(&mut self, foe: Foe, events: &mut Vec<Event>) {
-        if std::mem::replace(&mut self.foe_alive[foe.index()], false) {
-            events.push(Event::TargetDestroyed { target: foe });
-            self.rebuild_targets();
+        if let Some((bullet, part)) = hits.player {
+            self.kill_player(DeathCause::Shot { bullet, part }, events);
         }
     }
 
-    fn foe_shape(&self, foe: Foe) -> Shape {
+    /// Kills a foe if it is alive, and stops bullets and props hitting it. An enemy drops its gun,
+    /// which pops up towards the player.
+    fn kill(
+        &mut self,
+        foe: Foe,
+        cause: KillCause,
+        at: Vec3,
+        impulse: Vec3,
+        events: &mut Vec<Event>,
+    ) {
+        if !self.foe_alive(foe) {
+            return;
+        }
         match foe {
             Foe::Turret => {
-                let top = self.level.turret;
-                Shape::Capsule {
+                self.turret_alive = false;
+                events.push(Event::TargetDestroyed { target: foe });
+            }
+            Foe::Enemy(i) => {
+                let e = &mut self.enemies[i];
+                e.state = EnemyState::Dead;
+                let gun = e.gun.take();
+                let (pos, facing) = (e.pos, e.facing);
+                if let Some(g) = gun {
+                    self.drop_gun(g, true);
+                }
+                events.push(Event::EnemyKilled(Kill {
+                    enemy: i,
+                    cause,
+                    pos,
+                    facing,
+                    at,
+                    impulse,
+                    gun,
+                }));
+            }
+        }
+        self.rebuild_targets();
+    }
+
+    /// An enemy's gun leaves its hand: it falls from where it is, popped up towards the player if
+    /// `toss` (its owner died), straight down otherwise (dropped empty).
+    fn drop_gun(&mut self, prop: usize, toss: bool) {
+        let t = self.tunables;
+        let p = self.props[prop];
+        let mut velocity = Vec3::ZERO;
+        if toss {
+            let flat = Vec3::new(self.eyes.x - p.pos.x, 0, self.eyes.z - p.pos.z);
+            velocity = flat.with_length(t.enemies.drop_toward_mm_s)
+                + Vec3::new(0, t.enemies.drop_up_mm_s, 0);
+        }
+        let radius = t.props.shape(p.kind).radius_mm;
+        let origin = push_out(&self.level.boxes, p.pos, radius);
+        let frame = Frame::new(origin, p.axis, Vec3::new(0, DIR_ONE, 0));
+        let p = &mut self.props[prop];
+        p.pos = origin;
+        p.state = PropState::Falling(Flight {
+            origin,
+            velocity,
+            age_us: 0,
+            bounced: false,
+        });
+        (p.spin_axis, p.spin_mdeg_s) = release_spin(velocity, &frame, &t.props);
+    }
+
+    /// The player was hit: in a level that can be lost and is on, they die and the world freezes.
+    fn kill_player(&mut self, cause: DeathCause, events: &mut Vec<Event>) {
+        if self.level.start.is_some() && self.phase == Phase::Playing {
+            self.phase = Phase::Dead;
+            events.push(Event::PlayerKilled { cause });
+        }
+    }
+
+    /// A foe's hit shapes: the turret's capsule, or an enemy's head and torso.
+    fn foe_shapes(&self, foe: Foe) -> [Option<Shape>; 2] {
+        match foe {
+            Foe::Turret => {
+                let Some(top) = self.level.turret else {
+                    return [None, None];
+                };
+                let turret = Shape::Capsule {
                     a: top - Vec3::new(0, self.tunables.turret_height_mm, 0),
                     b: top,
                     radius: self.tunables.turret_radius_mm,
-                }
+                };
+                [Some(turret), None]
             }
+            Foe::Enemy(i) => self.enemies[i].shapes(&self.tunables.enemies).map(Some),
         }
     }
 
@@ -856,9 +1222,11 @@ impl World {
         let body = player_targets(&self.tunables.body, self.eyes);
         let mut n = 0;
         let mut push = |w: &mut Self, target: Target, id: TargetId| {
-            w.targets[n] = target;
-            w.target_ids[n] = id;
-            n += 1;
+            if n < MAX_TARGETS {
+                w.targets[n] = target;
+                w.target_ids[n] = id;
+                n += 1;
+            }
         };
         push(self, body[HEAD], TargetId::Body(BodyPart::Head));
         push(self, body[TORSO], TargetId::Body(BodyPart::Torso));
@@ -872,10 +1240,14 @@ impl World {
                 push(self, target, TargetId::Held(hand, prop));
             }
         }
-        for foe in Foe::ALL {
-            if self.foe_alive[foe.index()] {
+        for f in 0..MAX_FOES {
+            let foe = Foe::from_index(f);
+            if !self.foe_alive(foe) {
+                continue;
+            }
+            for shape in self.foe_shapes(foe).into_iter().flatten() {
                 let target = Target {
-                    shape: self.foe_shape(foe),
+                    shape,
                     team: Team::Enemy,
                 };
                 push(self, target, TargetId::Foe(foe));
@@ -887,11 +1259,14 @@ impl World {
     /// The turret fires every period of world time, at the eyes, while it is alive.
     fn fire_turret(&mut self, now: i64, events: &mut Vec<Event>) {
         let period = i64::from(self.tunables.turret_period_us);
-        if !self.foe_alive[Foe::Turret.index()] {
+        let Some(from) = self.level.turret else {
+            return;
+        };
+        if !self.turret_alive {
             return;
         }
         let mut shots = 0;
-        let mut shot = [false; MAX_FOES];
+        let mut hits = Hits::default();
         while self.next_shot_us <= now {
             if shots == MAX_SHOTS_PER_TICK {
                 // Drop the backlog rather than fire a volley.
@@ -902,7 +1277,6 @@ impl World {
             shots += 1;
             let fired_at = self.next_shot_us;
             self.next_shot_us += period;
-            let from = self.level.turret;
             let speed = self.tunables.turret_bullet_speed_mm_s;
             let aim = match (self.eyes - from).with_length(speed) {
                 Vec3::ZERO => Vec3::new(0, 0, speed),
@@ -916,13 +1290,161 @@ impl World {
                     let targets = &self.targets[..self.target_count];
                     if let Some(hit) = self.bullets.advance(slot, late, &self.level.boxes, targets)
                     {
-                        events.push(bullet_event(hit, &self.target_ids, &mut shot));
+                        events.push(bullet_event(hit, &self.target_ids, &mut hits));
                     }
                 }
                 Err(_) => events.push(Event::BulletRefused),
             }
         }
-        self.destroy_shot(shot, events);
+        self.apply_hits(&hits, events);
+    }
+
+    /// The enemies' part of a tick from world time `tick_start` to `now`: the current wave's due
+    /// enemies come in, then each live one makes its due transitions, re-plans and moves. Enemies
+    /// carry their guns along.
+    fn run_enemies(&mut self, tick_start: i64, now: i64, events: &mut Vec<Event>) {
+        if self.phase != Phase::Playing {
+            return;
+        }
+        self.spawn_due(tick_start, now, events);
+        let t = self.tunables.enemies;
+        for i in 0..self.enemy_count {
+            if !self.enemies[i].is_active() {
+                continue;
+            }
+            for _ in 0..MAX_ENEMY_STEPS {
+                if self.phase != Phase::Playing {
+                    return;
+                }
+                let ammo = self.enemies[i]
+                    .gun
+                    .map_or(0, |g| self.props[g].gun.shots_left);
+                let path = &self.level.enemies[i].path;
+                let Some(act) = self.enemies[i].next(now, path, self.eyes, ammo, &t) else {
+                    break;
+                };
+                self.enemy_act(i, act, now, events);
+            }
+            self.enemies[i].replan(now, self.eyes, &t);
+            self.enemies[i].place(now);
+        }
+        for i in 0..self.enemy_count {
+            let e = &self.enemies[i];
+            if let (true, Some(g)) = (e.is_active(), e.gun) {
+                let p = &mut self.props[g];
+                p.pos = e.gun_point(&t);
+                p.axis = e.facing;
+            }
+        }
+        self.rebuild_targets();
+    }
+
+    /// Brings in the current wave's enemies whose time has come, while there is room.
+    fn spawn_due(&mut self, tick_start: i64, now: i64, events: &mut Vec<Event>) {
+        let mut active = self.enemies().iter().filter(|e| e.is_active()).count();
+        for i in 0..self.enemy_count {
+            if active >= MAX_ACTIVE_ENEMIES {
+                return;
+            }
+            let spawn = &self.level.enemies[i];
+            if self.enemies[i].state != EnemyState::Waiting || spawn.wave != self.wave {
+                continue;
+            }
+            let due = self.wave_at_us.saturating_add(spawn.delay_us.into());
+            if due > now {
+                continue;
+            }
+            // From the moment it came due, or (held back by the cap) from this tick.
+            let at = due.max(tick_start);
+            self.enemies[i].spawn(at, &spawn.path, i, &self.tunables.enemies);
+            active += 1;
+            events.push(Event::EnemySpawned { enemy: i });
+        }
+    }
+
+    /// Does what enemy `i`'s transition implies.
+    fn enemy_act(&mut self, i: usize, act: Act, now: i64, events: &mut Vec<Event>) {
+        let t = self.tunables.enemies;
+        match act {
+            Act::Moved => {}
+            Act::Telegraph { fire_at_us } => events.push(Event::EnemyAiming {
+                enemy: i,
+                fire_at_us,
+            }),
+            Act::Fire { at_us } => self.enemy_fire(i, at_us, now, events),
+            Act::OutOfAmmo { .. } => {
+                if let Some(g) = self.enemies[i].gun.take() {
+                    self.drop_gun(g, false);
+                    events.push(Event::EnemyDisarmed { enemy: i, prop: g });
+                }
+            }
+            Act::Windup { strike_at_us } => events.push(Event::EnemyWindup {
+                enemy: i,
+                strike_at_us,
+            }),
+            Act::Strike { .. } => {
+                events.push(Event::EnemyStruck { enemy: i });
+                let fist = self.enemies[i].fist(&t);
+                let body = player_targets(&self.tunables.body, self.eyes);
+                for (part, k) in [(BodyPart::Head, HEAD), (BodyPart::Torso, TORSO)] {
+                    let s = body[k].shape;
+                    if s.core_distance(fist) <= s.radius() + t.fist_radius_mm {
+                        self.kill_player(DeathCause::Struck { enemy: i, part }, events);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Enemy `i` pulls its trigger at world time `at_us`: a round at the player, by the weapon
+    /// rules (ammo, cooldown, pellets), at the enemies' bullet speed, flown since then.
+    fn enemy_fire(&mut self, i: usize, at_us: i64, now: i64, events: &mut Vec<Event>) {
+        let t = self.tunables.enemies;
+        let Some(g) = self.enemies[i].gun else {
+            return;
+        };
+        let Some(kind) = self.props[g].kind.gun() else {
+            return;
+        };
+        let stats = GunStats {
+            bullet_speed_mm_s: t.bullet_speed_mm_s,
+            ..*self.tunables.guns.stats(kind)
+        };
+        if self.props[g].gun.pull(&stats, at_us) != Pull::Fired {
+            return;
+        }
+        let e = &self.enemies[i];
+        let from = e.muzzle(&t);
+        let frame = aim_frame(from, e.aim_point(self.eyes, &t));
+        let mut velocities = [Vec3::ZERO; MAX_PELLETS];
+        let n = round_velocities(&stats, &frame, &mut velocities);
+        events.push(Event::EnemyFired { enemy: i, prop: g });
+        self.spawn_round(from, &velocities[..n], Team::Enemy, now - at_us, events);
+    }
+
+    /// After the enemies: a wave whose enemies are all dead is cleared, and the next one is due a
+    /// delay later; the last one cleared wins the level.
+    fn run_flow(&mut self, now: i64, events: &mut Vec<Event>) {
+        if self.phase != Phase::Playing || self.enemy_count == 0 {
+            return;
+        }
+        let dead = |w: &Self, wave: Option<u8>| {
+            (0..w.enemy_count)
+                .filter(|&i| wave.is_none_or(|n| w.level.enemies[i].wave == n))
+                .all(|i| w.enemies[i].state == EnemyState::Dead)
+        };
+        if !dead(self, Some(self.wave)) {
+            return;
+        }
+        events.push(Event::WaveCleared { wave: self.wave });
+        if dead(self, None) {
+            self.phase = Phase::Won;
+            events.push(Event::LevelWon);
+            return;
+        }
+        self.wave = self.wave.saturating_add(1);
+        self.wave_at_us = now + i64::from(self.tunables.flow.wave_delay_us);
     }
 }
 
@@ -932,6 +1454,14 @@ enum PropContact {
     Hand(Hand),
     Wall(usize),
     Foe(Foe),
+}
+
+/// What a batch of bullets hit, to act on after reporting: per foe, the first hit's point and the
+/// bullet's velocity; the first hit on the player.
+#[derive(Clone, Copy, Debug, Default)]
+struct Hits {
+    foes: [Option<(Vec3, Vec3)>; MAX_FOES],
+    player: Option<(usize, BodyPart)>,
 }
 
 /// Moves a prop's centre `p` out of every level box it is in (grown by its `radius`), along the
@@ -994,13 +1524,16 @@ fn player_targets(body: &PlayerBody, eyes: Vec3) -> [Target; 2] {
     t
 }
 
-/// The event for a bullet's hit; marks a foe it hit in `shot`.
-fn bullet_event(hit: BulletHit, ids: &[TargetId], shot: &mut [bool; MAX_FOES]) -> Event {
+/// The event for a bullet's hit; notes a hit on a foe or the player in `hits`.
+fn bullet_event(hit: BulletHit, ids: &[TargetId], hits: &mut Hits) -> Event {
     let (bullet, at) = (hit.slot, hit.at);
     match hit.struck {
         Struck::Wall(wall) => Event::BulletHitWall { bullet, wall, at },
         Struck::Target(i) => match ids[i] {
-            TargetId::Body(part) => Event::PlayerHit { bullet, part, at },
+            TargetId::Body(part) => {
+                hits.player.get_or_insert((bullet, part));
+                Event::PlayerHit { bullet, part, at }
+            }
             TargetId::Held(hand, prop) => Event::BulletBlocked {
                 bullet,
                 hand,
@@ -1008,7 +1541,7 @@ fn bullet_event(hit: BulletHit, ids: &[TargetId], shot: &mut [bool; MAX_FOES]) -
                 at,
             },
             TargetId::Foe(target) => {
-                shot[target.index()] = true;
+                hits.foes[target.index()].get_or_insert((at, hit.velocity));
                 Event::TargetShot { bullet, target, at }
             }
         },
@@ -1036,6 +1569,9 @@ impl Hasher for Fnv1a {
         }
     }
 }
+
+#[cfg(test)]
+mod flow_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1157,7 +1693,7 @@ mod tests {
         assert!(late > 0, "the shot is due mid-tick");
         let b = world.bullets()[bullet];
         assert_eq!(b.age_us, late);
-        let flown = i64::from(b.pos.z - level.turret.z);
+        let flown = i64::from(b.pos.z - level.turret.unwrap().z);
         let want = late * i64::from(t.turret_bullet_speed_mm_s) / 1_000_000;
         assert!((flown - want).abs() <= 1, "{flown} vs {want}");
     }
@@ -1176,7 +1712,9 @@ mod tests {
         };
         assert_eq!(part, BodyPart::Head);
         // Contact when the bullet is head radius + bullet radius from the head's centre.
-        let gap = (standing() - level.turret).length() - t.body.head_radius_mm - t.bullet_radius_mm;
+        let gap = (standing() - level.turret.unwrap()).length()
+            - t.body.head_radius_mm
+            - t.bullet_radius_mm;
         let flight = i64::from(gap) * 1_000_000 / i64::from(t.turret_bullet_speed_mm_s);
         let expected = i64::from(t.turret_period_us) + flight;
         // Positions are whole millimetres, rounded to nearest, so contact can come up to half a
@@ -2008,7 +2546,7 @@ mod tests {
     fn punch_from(start_z: i32, mm_s: i32, bat_stop: Option<i32>) -> (World, bool) {
         let start = Vec3::new(0, 1_200, start_z);
         let mut level = room_with(&[(PropKind::Bat, start, Vec3::new(0, 0, -1))]);
-        level.turret = Vec3::new(0, 1_400, -700);
+        level.turret = Some(Vec3::new(0, 1_400, -700));
         let mut world = World::new(level, WorldTunables::default());
         let mut rig = Rig::new();
         rig.pos[RIGHT] = start;
@@ -2091,7 +2629,7 @@ mod tests {
     fn a_pistol_shot_destroys_the_turret_and_it_stops_firing() {
         let hand = Vec3::new(200, 1_300, -300);
         let level = LevelDesc::test_room();
-        let body = level.turret - Vec3::new(0, 250, 0);
+        let body = level.turret.unwrap() - Vec3::new(0, 250, 0);
         let (mut world, mut rig) = armed(PropKind::Pistol, real_time(), hand, body);
         rig.hands[RIGHT].trigger = true;
         let events = until_destroyed(&mut world, &rig, 120);
@@ -2326,7 +2864,7 @@ mod tests {
                 w.hands[RIGHT].tracker.push(1, Vec3::ZERO)
             }),
             ("a hand's buttons", |w| w.hands[LEFT].grip = true),
-            ("a foe", |w| w.foe_alive[0] = false),
+            ("a foe", |w| w.turret_alive = false),
             ("real time", |w| w.real_us += 1),
             ("the eyes", |w| w.eyes.y += 1),
             ("a carried action", |w| w.carried_action = true),
@@ -2543,7 +3081,7 @@ mod tests {
         // One tick carries the fist from in front of the turret to behind it: it never ends a
         // tick inside, but its path went through.
         let mut level = room_with(&[]);
-        level.turret = Vec3::new(0, 1_400, -700);
+        level.turret = Some(Vec3::new(0, 1_400, -700));
         let mut world = World::new(level, WorldTunables::default());
         let mut rig = Rig::new();
         rig.pos[RIGHT] = Vec3::new(0, 1_200, -300);

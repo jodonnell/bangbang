@@ -57,6 +57,8 @@ pub struct BulletHit {
     pub slot: usize,
     pub struck: Struck,
     pub at: Vec3,
+    /// The bullet's velocity (mm/s): which way the hit pushes.
+    pub velocity: Vec3,
 }
 
 /// Spawning failed: every slot is in use. The shot is dropped.
@@ -168,7 +170,12 @@ impl BulletPool {
             b.age_us = age;
             b.alive = false;
             self.live -= 1;
-            return Some(BulletHit { slot, struck, at });
+            return Some(BulletHit {
+                slot,
+                struck,
+                at,
+                velocity: b.velocity,
+            });
         }
         let b = &mut self.slots[slot];
         b.pos = end;

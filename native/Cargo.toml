@@ -5,7 +5,9 @@ members = ["core", "godot"]
 resolver = "2"
 
 [workspace.lints.rust]
-# The only unsafe code is godot-rust's entry point (godot/src/lib.rs), allowed where it is.
+# The only unsafe code: godot-rust's entry point (godot/src/lib.rs), the xr_layer crate (from
+# M0a, on branches that have it) and core's test-only counting allocator
+# (core/src/alloc_count.rs), each allowed where it is.
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
