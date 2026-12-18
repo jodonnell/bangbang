@@ -373,8 +373,8 @@ impl PlayerRig {
         XrInput::new().read(&self.snapshot).to_dictionary()
     }
 
-    /// The glove of hand `side` (0 left, 1 right) as drawn: {hold ("nothing", "gun", "shaft",
-    /// "thing"), tilt (degrees up from the aim), curl (the thumb, the index finger and the others,
+    /// The glove of hand `side` (0 left, 1 right) as drawn: {hold ("nothing", "gun", "smg",
+    /// "bat", "bottle", "mug", "ashtray"), tilt (degrees up from the aim), curl (the thumb, the index finger and the others,
     /// 0 to 1)}; empty without one. Allocates: for tests.
     #[func]
     fn glove_info(&self, side: i64) -> VarDictionary {
@@ -513,7 +513,7 @@ impl PlayerRig {
         self.snapshot = snapshot;
         self.show(&snapshot);
         for (glove, hand) in self.gloves.iter_mut().zip(&snapshot.hands) {
-            if let Some(glove) = glove.as_mut().filter(|_| hand.tracked) {
+            if let Some(glove) = glove.as_mut().filter(|_| hand.tracked || self.shows_poses) {
                 // A hand with an aim of its own is in the controller's grip pose; without one (or
                 // in poses shown from the world) its basis is the aim's.
                 let in_grip = hand.aim.is_some() && !self.shows_poses;
@@ -547,9 +547,14 @@ impl PlayerRig {
             }
         };
         let to_rig = origin.affine_inverse();
-        for (node, transform) in self.hands.iter_mut().zip(hands) {
+        for (side, (node, transform)) in self.hands.iter_mut().zip(hands).enumerate() {
             if let Some(node) = node.as_mut() {
                 node.set_transform(to_rig * transform);
+                // Controllers lying untracked must not hide them: a soak draws what a player sees.
+                if !self.hands_shown[side] {
+                    self.hands_shown[side] = true;
+                    node.set_visible(true);
+                }
             }
         }
     }
@@ -629,7 +634,7 @@ impl PlayerRig {
             if hand.tracked {
                 node.set_transform(hand.transform);
             }
-            if self.hands_shown[side] != hand.tracked {
+            if self.hands_shown[side] != hand.tracked && !self.shows_poses {
                 self.hands_shown[side] = hand.tracked;
                 node.set_visible(hand.tracked);
             }

@@ -55,7 +55,7 @@ use game_core::bot::Bot;
 use game_core::enemy::EnemyState;
 use game_core::frame_stream::phase_code;
 use game_core::level::LevelDesc;
-use game_core::prop::{Hand, PropKind, PropState};
+use game_core::prop::{Hand, PropState};
 use game_core::stress::Stress;
 use game_core::world::{Event, Phase, World};
 use godot::classes::{
@@ -1251,11 +1251,7 @@ impl GameWorld {
                 .hand(hand)
                 .held
                 .and_then(|prop| world.props().get(prop))
-                .map_or(Hold::Nothing, |p| match p.kind {
-                    PropKind::Pistol | PropKind::Shotgun | PropKind::Smg => Hold::Gun,
-                    PropKind::Bat | PropKind::Bottle => Hold::Shaft,
-                    PropKind::Mug | PropKind::Ashtray => Hold::Thing,
-                });
+                .map_or(Hold::Nothing, |p| Hold::of(p.kind));
             let shown = &mut self.holds[hand.index()];
             if *shown != hold {
                 *shown = hold;

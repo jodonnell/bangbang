@@ -185,6 +185,10 @@ pub struct HandInput {
     pub forward: Vec3,
     /// The hand's up, any length.
     pub up: Vec3,
+    /// The line through the closed fist towards the thumb, and the way "up" across it, any length:
+    /// what a held thing that isn't a gun lies along (the controller's grip pose, its handle).
+    /// `None`: as the hand points.
+    pub fist: Option<(Vec3, Vec3)>,
     pub grip: bool,
     pub trigger: bool,
 }
@@ -195,6 +199,7 @@ impl Default for HandInput {
         Self {
             forward: f.forward,
             up: f.up,
+            fist: None,
             grip: false,
             trigger: false,
         }
@@ -391,8 +396,11 @@ pub enum Event {
 /// One hand's state between ticks.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HandState {
-    /// Where the hand is and points this tick.
+    /// Where the hand is this tick, and how what it holds lies: as the hand points with a gun or
+    /// nothing, along the fist with anything else ([`HandInput::fist`]).
     pub frame: Frame,
+    /// The frame along the fist this tick.
+    fist: Frame,
     /// Where it was last tick.
     prev_pos: Vec3,
     tracker: crate::prop::HandTracker,
@@ -876,7 +884,16 @@ impl World {
         let real_us = self.real_us;
         let hs = &mut self.hands[hand.index()];
         hs.prev_pos = hs.frame.pos;
-        hs.frame = Frame::new(pos, input.forward, input.up);
+        let (along, up) = input.fist.unwrap_or((input.forward, input.up));
+        hs.fist = Frame::new(pos, along, up);
+        let by_fist = hs
+            .held
+            .is_some_and(|prop| self.props[prop].kind.gun().is_none());
+        hs.frame = if by_fist {
+            hs.fist
+        } else {
+            Frame::new(pos, input.forward, input.up)
+        };
         hs.tracker.push(real_us, pos);
     }
 
@@ -912,8 +929,12 @@ impl World {
     fn hold(&mut self, hand: Hand, prop: usize) {
         let hs = &mut self.hands[hand.index()];
         hs.held = Some(prop);
-        let frame = hs.frame;
         let p = &mut self.props[prop];
+        if p.kind.gun().is_none() {
+            // From this tick on, so it doesn't swing round in the hand on the next.
+            hs.frame = hs.fist;
+        }
+        let frame = hs.frame;
         let grip = match p.kind.gun() {
             Some(g) => self.tunables.guns.stats(g).grip,
             None if p.kind.is_melee() => self.tunables.props.bat_grip,
@@ -2444,6 +2465,48 @@ mod tests {
             }]
         );
         assert_eq!(world.props()[0].state, PropState::Resting);
+    }
+
+    /// A hand pointing ahead (-z) with its fist straight up.
+    fn fist_up() -> HandInput {
+        HandInput {
+            fist: Some((Vec3::new(0, DIR_ONE, 0), Vec3::new(0, 0, DIR_ONE))),
+            ..HandInput::default()
+        }
+    }
+
+    #[test]
+    fn a_gun_points_as_the_hand_does_and_anything_else_lies_along_the_fist() {
+        let at = Vec3::new(0, 1_200, -300);
+        for kind in PropKind::ALL {
+            let level = room_with(&[(kind, at, Vec3::new(0, 0, -1))]);
+            let mut world = World::new(level, WorldTunables::default());
+            let mut rig = Rig::new();
+            let mut events = World::new_event_buffer();
+            rig.pos[RIGHT] = at;
+            rig.hands[RIGHT] = fist_up();
+            rig.step(&mut world, &mut events);
+            rig.hands[RIGHT].grip = true;
+            rig.step(&mut world, &mut events);
+            let want = if kind.gun().is_some() {
+                Vec3::new(0, 0, -DIR_ONE)
+            } else {
+                Vec3::new(0, DIR_ONE, 0)
+            };
+            // From the tick it is taken, and the same on the next: it doesn't swing in the hand.
+            let taken = world.props()[0];
+            assert_eq!(taken.axis, want, "{kind:?}");
+            rig.step(&mut world, &mut events);
+            assert_eq!(world.props()[0].axis, want, "{kind:?}");
+            assert_eq!(world.props()[0].pos, taken.pos, "{kind:?}");
+            assert_eq!(world.hand(Hand::Right).swing_mm_s, 0, "{kind:?}");
+            // Empty again, the hand points as it aims.
+            rig.hands[RIGHT].grip = false;
+            rig.step(&mut world, &mut events);
+            rig.step(&mut world, &mut events);
+            let ahead = Vec3::new(0, 0, -DIR_ONE);
+            assert_eq!(world.hand(Hand::Right).frame.forward, ahead, "{kind:?}");
+        }
     }
 
     /// Grabs a bottle in the right hand at `from`, holds still for 10 ticks, then moves at

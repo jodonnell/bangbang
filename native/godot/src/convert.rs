@@ -10,10 +10,10 @@ use godot::prelude::*;
 use crate::input::{HandInput, InputSnapshot};
 
 /// The core's input for a tick of `tick_us` from the rig's snapshot: the head's eyes and neck,
-/// each hand's grip position and aim directions and its buttons (`game_core::pose`).
+/// each hand's grip position, aim and fist directions and its buttons (`game_core::pose`).
 pub(crate) fn snapshot_input(snapshot: &InputSnapshot, tick_us: u32) -> TickInput {
     let hand = |h: &HandInput| FloatHand {
-        grip: float_pose(&h.transform),
+        grip: float_pose(&Transform3D::new(h.fist_basis(), h.transform.origin)),
         aim: float_pose(&Transform3D::new(h.aim_basis(), h.transform.origin)),
         grip_pressed: h.grip_pressed,
         trigger_pressed: h.trigger_pressed,

@@ -23,6 +23,7 @@ use godot::prelude::*;
 
 use crate::convert::{axis_basis, frame_basis, metres, unit};
 use crate::enemy_views::ArmRig;
+use crate::gloves::held_turn;
 use crate::look;
 use crate::mesh::MeshBuilder;
 
@@ -592,7 +593,9 @@ fn prop_transform(
     rest: &Transform3D,
 ) -> Option<Transform3D> {
     let basis = match p.state {
-        PropState::Held { hand, .. } => frame_basis(&world.hand(hand).frame),
+        PropState::Held { hand, .. } => {
+            frame_basis(&world.hand(hand).frame) * held_turn(p.kind, hand.index())
+        }
         PropState::Carried { enemy } => {
             let e = world.enemies().get(enemy).filter(|e| e.is_active())?;
             return Some(arms.hold(e, world.now_us(), &world.tunables().enemies));

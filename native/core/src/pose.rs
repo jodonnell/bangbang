@@ -173,6 +173,7 @@ pub fn tick_input(tick_us: u32, head: &FloatPose, hands: &[FloatHand; 2]) -> Tic
         HandInput {
             forward,
             up,
+            fist: Some(hand_dirs(&h.grip)),
             grip: h.grip_pressed,
             trigger: h.trigger_pressed,
         }

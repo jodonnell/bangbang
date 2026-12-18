@@ -16,11 +16,11 @@ const GRIP_TILT := 60.2
 const HOLDS := {
 	"pistol": "gun",
 	"shotgun": "gun",
-	"smg": "gun",
-	"bottle": "shaft",
-	"bat": "shaft",
-	"mug": "thing",
-	"ashtray": "thing",
+	"smg": "smg",
+	"bottle": "bottle",
+	"bat": "bat",
+	"mug": "mug",
+	"ashtray": "ashtray",
 }
 
 var _game: GameRoot
@@ -95,6 +95,11 @@ func _holds() -> void:
 		await _pose(at, 0.0, 1.0)
 		_check(_rig.glove_info(1)["hold"] == HOLDS[kind], "the %s is held as a %s" % [kind, HOLDS[kind]])
 		_check(_rig.glove_info(0)["hold"] == "nothing", "the other hand holds nothing")
+		var fist: Vector3 = -(_rig.get_node("RightHand/Glove") as Node3D).global_basis.z
+		if kind in ["bat", "bottle"]:
+			_check((-_world.prop_view(i).global_basis.z).dot(fist) > 0.999, "the %s lies along the fist" % kind)
+		elif kind == "mug":
+			_check(_world.prop_view(i).global_basis.y.dot(fist) > 0.999, "the mug stands in it")
 		if kind == "pistol":
 			var ready := _curl()
 			await _pose(at, 1.0, 1.0)

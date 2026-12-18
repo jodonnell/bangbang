@@ -468,7 +468,8 @@ func _deflect() -> void:
 	var sounds: Dictionary = _world.sound_info()["counts"]
 	_check(_hapt("deflect", "right") == 0 and int(sounds["deflect"]) == 0, "nothing deflected yet")
 	# Held upright by its middle at eye height, 6 m/s between 35 and 75 cm ahead.
-	var upright := Basis(Vector3.RIGHT, PI / 2)
+	# The bat lies along the fist, which is GRIP_TILT (gloves.rs) up from the aim.
+	var upright := Basis(Vector3.RIGHT, PI / 2 - 1.05)
 	var frames := 0
 	var toward := Vector3.FORWARD
 	var hand := Vector3.ZERO

@@ -25,6 +25,8 @@
 
 use godot::prelude::*;
 
+use crate::gloves::GRIP_TILT;
+
 /// Index of the left hand in [`InputSnapshot::hands`].
 pub(crate) const LEFT: usize = 0;
 /// Index of the right hand.
@@ -140,6 +142,17 @@ impl HandInput {
     /// The basis the hand points by: the aim pose's, or the grip pose's without one.
     pub(crate) fn aim_basis(&self) -> Basis {
         self.aim.unwrap_or(self.transform.basis)
+    }
+
+    /// The basis of the closed fist (-z through it towards the thumb): the grip pose's. A hand
+    /// without an aim of its own has its aim for a transform, and its fist is turned up from it as
+    /// a controller's is.
+    pub(crate) fn fist_basis(&self) -> Basis {
+        if self.aim.is_some() {
+            self.transform.basis
+        } else {
+            self.transform.basis * Basis::from_axis_angle(Vector3::RIGHT, GRIP_TILT)
+        }
     }
 
     /// A scripted hand's defaults: tracked at the identity, nothing pressed.

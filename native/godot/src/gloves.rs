@@ -13,9 +13,12 @@
 //! model's flat hand) to 1 (a fist).
 //!
 //! **What a hand does** ([`Pose`]) follows what it holds ([`Hold`]): how it lies on the thing, and
-//! how far each finger closes. A held thing points where the hand aims, not along the grip, so the
-//! glove turns on to it: on the Quest 3 the grip frame is the aim frame turned [`GRIP_TILT`] up.
+//! how far each finger closes. A gun points where the hand aims, not along the grip, so the glove
+//! turns on to its handle: on the Quest 3 the grip frame is the aim frame turned [`GRIP_TILT`] up.
+//! Anything else lies along the fist (`game_core`'s `HandInput::fist`), and the glove stays where
+//! the real hand is.
 
+use game_core::prop::PropKind;
 use godot::classes::mesh::ArrayType;
 use godot::classes::{Mesh, MeshInstance3D, Node3D, PackedScene, ShaderMaterial, Skin};
 use godot::obj::EngineEnum;
@@ -75,31 +78,24 @@ const FINGER_BEND: [f32; 3] = [1.15, 1.55, 0.95];
 pub(crate) const GRIP_TILT: f32 = 1.05;
 /// How far round the wrist from its back, towards the thumb, something worn on it sits (radians).
 const WATCH_TURN: f32 = 1.45;
+/// A hand on a gun's handle, forward on to it and down to the trigger ([`Pose`]'s shift).
+const GUN_SHIFT: [f32; 3] = [0.002, -0.013, 0.010];
 /// How fast a glove takes its pose (a part of the way left, a second).
 const SPEED: f32 = 28.0;
 /// Changes smaller than this aren't sent.
 const STILL: f32 = 0.002;
 
+/// After `look::LIGHT` and [`closing`].
 const SHADER: &str = r"
-// How far the thumb, the index finger and the other three are closed, 0 to 1.
-uniform vec3 curl = vec3(0.0);
-
 varying vec3 world_normal;
 varying vec3 to_eye;
 
 void vertex() {
 	// CUSTOM0: how far this vertex follows its finger's joints, from the palm out, and the finger.
-	int finger = int(CUSTOM0.w + 0.5);
-	float closed = finger == 0 ? curl.x : (finger == 1 ? curl.y : curl.z);
+	vec3 v = VERTEX;
 	vec3 n = NORMAL;
-	if (CUSTOM0.x > 0.0) {
-		for (int joint = 2; joint >= 0; joint--) {
-			int at = finger * 3 + joint;
-			float a = BEND[at] * closed * CUSTOM0[joint];
-			VERTEX = PIVOT[at] + turn(VERTEX - PIVOT[at], AXIS[at], a);
-			n = turn(n, AXIS[at], a);
-		}
-	}
+	close_finger(v, n, CUSTOM0);
+	VERTEX = v;
 	world_normal = mat3(MODEL_MATRIX) * n;
 	to_eye = CAMERA_POSITION_WORLD - (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 }
@@ -116,20 +112,58 @@ pub(crate) enum Hold {
     Nothing,
     /// A gun, by its handle, a finger on the trigger.
     Gun,
-    /// Something long that points ahead (a bat, a bottle).
-    Shaft,
-    /// Something to get the hand round (a mug, an ashtray).
-    Thing,
+    /// The SMG: a gun whose handle stands straight.
+    Smg,
+    /// A bat, by its handle.
+    Bat,
+    /// A bottle, round its body.
+    Bottle,
+    /// A mug, round its side.
+    Mug,
+    /// An ashtray, its bottom in the palm and the fingers over its rim.
+    Ashtray,
 }
 
 impl Hold {
+    /// How a hand holds a prop of `kind`.
+    pub(crate) fn of(kind: PropKind) -> Self {
+        match kind {
+            PropKind::Pistol | PropKind::Shotgun => Self::Gun,
+            PropKind::Smg => Self::Smg,
+            PropKind::Bat => Self::Bat,
+            PropKind::Bottle => Self::Bottle,
+            PropKind::Mug => Self::Mug,
+            PropKind::Ashtray => Self::Ashtray,
+        }
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Nothing => "nothing",
             Self::Gun => "gun",
-            Self::Shaft => "shaft",
-            Self::Thing => "thing",
+            Self::Smg => "smg",
+            Self::Bat => "bat",
+            Self::Bottle => "bottle",
+            Self::Mug => "mug",
+            Self::Ashtray => "ashtray",
         }
+    }
+}
+
+/// How a prop of `kind` in hand `side` is turned in the hand's frame (the core's: a gun's along the
+/// aim, anything else's along the fist): a mug stands along the fist, its handle clear of it, an ashtray faces out of the
+/// palm. The rest lie along the frame.
+pub(crate) fn held_turn(kind: PropKind, side: usize) -> Basis {
+    let quarter = std::f32::consts::FRAC_PI_2;
+    match kind {
+        PropKind::Mug => {
+            // Its handle (+x) out of the palm, clear of the fingers.
+            let handle = if back_sign(side) > 0.0 { 2.0 } else { 0.0 };
+            Basis::from_axis_angle(Vector3::RIGHT, -quarter)
+                * Basis::from_axis_angle(Vector3::UP, handle * quarter)
+        }
+        PropKind::Ashtray => Basis::from_axis_angle(Vector3::BACK, back_sign(side) * quarter),
+        _ => Basis::IDENTITY,
     }
 }
 
@@ -138,39 +172,38 @@ impl Hold {
 struct Pose {
     /// The fist's line up from where the hand aims (radians).
     tilt: f32,
-    /// How far the hand is moved towards its back (m), round a thick thing.
-    out: f32,
+    /// How far the hand is moved in its own frame (m): towards its back, its wrist and its little
+    /// finger.
+    shift: Vector3,
     /// The thumb, the index finger and the others, 0 to 1.
     curl: Vector3,
 }
 
 impl Pose {
-    /// The pose for `hold` with the trigger and the grip pulled so far (0 to 1).
+    /// The pose for `hold` with the trigger and the grip pulled so far (0 to 1). Only a gun turns
+    /// the hand: the rest lie along the fist as it is.
     fn of(hold: Hold, trigger: f32, grip: f32) -> Self {
+        let (trigger, grip) = (trigger.clamp(0.0, 1.0), grip.clamp(0.0, 1.0));
         // A hand at rest is a little closed.
-        let ease = |pulled: f32| 0.2 + 0.8 * pulled.clamp(0.0, 1.0);
-        match hold {
-            Hold::Nothing => Self {
-                tilt: GRIP_TILT,
-                out: 0.0,
-                curl: Vector3::new(0.10 + 0.9 * grip.clamp(0.0, 1.0), ease(trigger), ease(grip)),
-            },
-            Hold::Gun => Self {
-                tilt: std::f32::consts::FRAC_PI_2 - 0.26,
-                out: 0.004,
-                curl: Vector3::new(0.75, 0.34 + 0.22 * trigger.clamp(0.0, 1.0), 0.86),
-            },
-            Hold::Shaft => Self {
-                // Not all the way on to it: it lies across the palm, as the wrist allows.
-                tilt: 0.6,
-                out: 0.002,
-                curl: Vector3::new(0.85, 0.86, 0.86),
-            },
-            Hold::Thing => Self {
-                tilt: std::f32::consts::FRAC_PI_2,
-                out: 0.022,
-                curl: Vector3::new(0.35, 0.55, 0.55),
-            },
+        let ease = |pulled: f32| 0.2 + 0.8 * pulled;
+        let (tilt, shift, curl) = match hold {
+            Hold::Nothing => (
+                GRIP_TILT,
+                [0.0, 0.0, 0.0],
+                [0.10 + 0.9 * grip, ease(trigger), ease(grip)],
+            ),
+            Hold::Gun => (1.31, GUN_SHIFT, [0.62, 0.42 + 0.2 * trigger, 0.84]),
+            Hold::Smg => (1.45, GUN_SHIFT, [0.62, 0.42 + 0.2 * trigger, 0.84]),
+            Hold::Bat => (GRIP_TILT, [0.004, 0.0, 0.0], [0.85, 0.86, 0.86]),
+            Hold::Bottle => (GRIP_TILT, [0.030, 0.014, 0.0], [0.30, 0.50, 0.50]),
+            Hold::Mug => (GRIP_TILT, [0.032, 0.014, 0.0], [0.28, 0.49, 0.49]),
+            Hold::Ashtray => (GRIP_TILT, [0.034, 0.012, 0.0], [0.15, 0.42, 0.42]),
+        };
+        let vector = |v: [f32; 3]| Vector3::new(v[0], v[1], v[2]);
+        Self {
+            tilt,
+            shift: vector(shift),
+            curl: vector(curl),
         }
     }
 
@@ -178,7 +211,7 @@ impl Pose {
     fn toward(self, to: Self, part: f32) -> Self {
         let next = Self {
             tilt: self.tilt + (to.tilt - self.tilt) * part,
-            out: self.out + (to.out - self.out) * part,
+            shift: self.shift.lerp(to.shift, part),
             curl: self.curl.lerp(to.curl, part),
         };
         if next.off(&to) < STILL {
@@ -193,7 +226,7 @@ impl Pose {
         let c = (self.curl - other.curl).abs();
         (self.tilt - other.tilt)
             .abs()
-            .max((self.out - other.out).abs() * 100.0)
+            .max((self.shift - other.shift).length() * 100.0)
             .max(c.x.max(c.y).max(c.z))
     }
 }
@@ -277,10 +310,11 @@ impl Glove {
             return;
         }
         self.sent = Some((self.pose, hand_tilt));
-        self.node.set_transform(Transform3D::new(
-            Basis::from_axis_angle(Vector3::RIGHT, self.pose.tilt - hand_tilt),
-            Vector3::new(self.side * self.pose.out, 0.0, 0.0),
-        ));
+        let turn = Basis::from_axis_angle(Vector3::RIGHT, self.pose.tilt - hand_tilt);
+        let shift = self.pose.shift;
+        let shift = Vector3::new(self.side * shift.x, shift.y, shift.z);
+        self.node
+            .set_transform(Transform3D::new(turn, turn * shift));
         self.material
             .set_shader_parameter(&self.curl_name, &self.pose.curl.to_variant());
     }
@@ -512,25 +546,46 @@ impl Model {
 
     /// The shader, with the model's joints in it.
     fn shader(&self) -> String {
-        let vector = |v: Vector3| format!("vec3({:?}, {:?}, {:?})", v.x, v.y, v.z);
-        let (mut pivots, mut axes, mut turns) = (Vec::new(), Vec::new(), Vec::new());
-        for (finger, joints) in self.joints.iter().enumerate() {
-            for (joint, bend) in joints.iter().zip(bends(finger)) {
-                pivots.push(vector(joint.origin));
-                axes.push(vector(joint.basis.col_a().normalized_or_zero()));
-                turns.push(format!("{:?}", -bend));
-            }
-        }
         format!(
-            "shader_type spatial;\nrender_mode unshaded;\n\
-             const vec3 PIVOT[15] = {{ {} }};\nconst vec3 AXIS[15] = {{ {} }};\n\
-             const float BEND[15] = {{ {} }};\n{}{SHADER}",
-            pivots.join(", "),
-            axes.join(", "),
-            turns.join(", "),
-            look::LIGHT
+            "shader_type spatial;\nrender_mode unshaded;\n{}{}{SHADER}",
+            look::LIGHT,
+            closing(&self.joints)
         )
     }
+}
+
+/// The shader's `close_finger`: each finger's three turns written out with its joints as numbers,
+/// the outermost first. Written out on purpose: with the joints in constant arrays, indexed in a
+/// loop, the Quest 3 drew the gloves in the right eye only.
+fn closing(joints: &[[Transform3D; 4]; FINGERS]) -> String {
+    use std::fmt::Write;
+    let vector = |v: Vector3| format!("vec3({:?}, {:?}, {:?})", v.x, v.y, v.z);
+    let mut code = String::from(
+        "// How far the thumb, the index finger and the other three are closed, 0 to 1.\n\
+         uniform vec3 curl = vec3(0.0);\n\
+         void bend(inout vec3 v, inout vec3 n, vec3 pivot, vec3 axis, float a) {\n\
+         \tv = pivot + turn(v - pivot, axis, a);\n\tn = turn(n, axis, a);\n}\n\
+         void close_finger(inout vec3 v, inout vec3 n, vec4 follow) {\n",
+    );
+    for (finger, joints) in joints.iter().enumerate() {
+        let part = ["curl.x", "curl.y"].get(finger).unwrap_or(&"curl.z");
+        let start = if finger == 0 { "\t" } else { " else " };
+        // Writing to a String can't fail.
+        let _ = writeln!(code, "{start}if (follow.w < {finger}.5) {{");
+        for (k, name) in ["x", "y", "z"].iter().enumerate().rev() {
+            let (joint, bend) = (&joints[k], bends(finger)[k]);
+            let _ = writeln!(
+                code,
+                "\t\tbend(v, n, {}, {}, {:?} * {part} * follow.{name});",
+                vector(joint.origin),
+                vector(joint.basis.col_a().normalized_or_zero()),
+                -bend,
+            );
+        }
+        code.push_str("\t}");
+    }
+    code.push_str("\n}\n");
+    code
 }
 
 #[cfg(test)]
@@ -571,6 +626,13 @@ mod tests {
         assert!((frame.basis.col_c() - Vector3::RIGHT).length() < 1e-5);
         assert!((frame.basis.col_a() - Vector3::UP).length() < 1e-5);
         assert!(frame.origin.y < -0.005, "{}", frame.origin);
+    }
+
+    #[test]
+    fn the_shader_writes_every_joint_out() {
+        let code = closing(&flat_hand());
+        assert_eq!(code.matches("\t\tbend(").count(), 15);
+        assert!(!code.contains("for (") && !code.contains('['), "{code}");
     }
 
     #[test]
