@@ -131,6 +131,9 @@ pub struct PropTunables {
     pub throw_lookback_us: u32,
     /// A throw leaves at this much of the hand's speed, in permille. A drop isn't boosted.
     pub throw_boost_permille: i32,
+    /// The same for the upward part of a throw: less, so a hard one flies flat, not into the
+    /// ceiling.
+    pub throw_boost_up_permille: i32,
     /// Where the bat's centre sits in the hand's frame: the hand is near its handle's end. Guns
     /// have their own grips, and everything else is held by its centre.
     pub bat_grip: Vec3,
@@ -185,7 +188,8 @@ impl Default for PropTunables {
             fist_radius_mm: 50,
             throw_window_us: 60_000,
             throw_lookback_us: 80_000,
-            throw_boost_permille: 1_800,
+            throw_boost_permille: 2_500,
+            throw_boost_up_permille: 1_800,
             bat_grip: Vec3::new(0, 0, 300), // The handle ends 130 mm behind the hand.
             punch_window_us: 30_000,
             throw_min_speed_mm_s: 1_500,

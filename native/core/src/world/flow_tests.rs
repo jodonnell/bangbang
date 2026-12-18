@@ -596,6 +596,7 @@ fn a_thrown_prop_kills_an_enemy_at_once() {
     // the drop (no boost: it flies as the hand moved).
     let mut t = real_time();
     t.props.throw_boost_permille = 1_000;
+    t.props.throw_boost_up_permille = 1_000;
     let mut world = begun(arena_with(vec![pistol_in_front()]), prompt(t));
     run(&mut world, 2_000, |_, _| Rig::new(), |w, _| aiming(w));
     let bottle = world
@@ -672,14 +673,6 @@ fn a_dead_enemys_gun_falls_can_be_caught_and_fired() {
         panic!("falling: {:?}", world.props()[gun])
     };
     assert!(flight.velocity.y > 0, "popped up: {flight:?}");
-    // ...and towards the player, at the toss speed.
-    let to_player = Vec3::new(EYES.x - flight.origin.x, 0, EYES.z - flight.origin.z);
-    let across = Vec3::new(flight.velocity.x, 0, flight.velocity.z);
-    let toward = world.tunables().enemies.drop_toward_mm_s;
-    assert!(
-        (across - to_player.with_length(toward)).length() <= 2,
-        "{flight:?}"
-    );
     // Hold the right hand's grip where it will be 300 ms into its fall.
     let g = world.tunables().props.gravity_mm_s2;
     let catch_at = flight.pos_at(300_000, g);
@@ -708,6 +701,42 @@ fn a_dead_enemys_gun_falls_can_be_caught_and_fired() {
         1
     );
     assert_eq!(world.props()[gun].gun.shots_left, ammo - 1);
+}
+
+#[test]
+fn a_dead_enemys_gun_reaches_the_player_from_anywhere_in_the_arena() {
+    // From every spot an arena enemy with a gun walks to: its gun comes within a hand's reach of
+    // a point in front of the chest, touching nothing on the way.
+    let t = prompt(real_time());
+    let mut farthest = 0;
+    for (i, spot) in LevelDesc::arena().enemies.iter().enumerate() {
+        if spot.kind == EnemyKind::Fists {
+            continue;
+        }
+        let mut world = begun(arena_with(vec![pistol_in_front()]), t);
+        let mut events = World::new_event_buffer();
+        let rig = Rig::new();
+        rig.step(&mut world, &mut events);
+        let from = *spot.path.last().unwrap() + Vec3::new(0, 1_300, 0);
+        let gun = world.level_props;
+        world.enemies[0].gun = None; // Only the gun matters here.
+        world.props[gun].pos = from;
+        world.drop_gun(gun, true);
+        let away = Vec3::new(from.x - EYES.x, 0, from.z - EYES.z);
+        farthest = farthest.max(away.length());
+        let catch_at = EYES + away.with_length(400) - Vec3::new(0, 400, 0);
+        let mut nearest = i32::MAX;
+        for _ in 0..110 {
+            rig.step(&mut world, &mut events);
+            let touched = events
+                .iter()
+                .any(|e| matches!(e, Event::PropBounced { prop, .. } if *prop == gun));
+            assert!(!touched || nearest <= 100, "{i} from {from:?}: {events:?}");
+            nearest = nearest.min((world.props[gun].pos - catch_at).length());
+        }
+        assert!(nearest <= 100, "{i} from {from:?}: {nearest} mm short");
+    }
+    assert!(farthest >= 3_000, "{farthest}");
 }
 
 #[test]

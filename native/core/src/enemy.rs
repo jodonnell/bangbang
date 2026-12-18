@@ -104,9 +104,12 @@ pub struct EnemyTunables {
     pub chest_drop_mm: i32,
     /// World µs between re-plans (facing the player, re-aiming a charge).
     pub replan_us: u32,
-    /// A dead enemy's gun pops up at this speed, and towards the player at this one (mm/s).
-    pub drop_up_mm_s: i32,
-    pub drop_toward_mm_s: i32,
+    /// A dead enemy's gun flies to the player in this much world time, however far it is...
+    pub drop_flight_us: u32,
+    /// ...to a point this far in front of the eyes (towards the gun) and this far below them,
+    /// where a hand can catch it (mm).
+    pub drop_ahead_mm: i32,
+    pub drop_below_eyes_mm: i32,
 }
 
 impl Default for EnemyTunables {
@@ -131,8 +134,9 @@ impl Default for EnemyTunables {
             bullet_speed_mm_s: 4_000,
             chest_drop_mm: 500,
             replan_us: 100_000,
-            drop_up_mm_s: 2_500,
-            drop_toward_mm_s: 1_000,
+            drop_flight_us: 800_000, // The arc tops out about 0.8 m above the hand.
+            drop_ahead_mm: 400,
+            drop_below_eyes_mm: 400,
         }
     }
 }

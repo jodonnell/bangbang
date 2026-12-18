@@ -152,6 +152,7 @@ tunables! {
         props_throw_window_us: i64 = (props.throw_window_us);
         props_throw_lookback_us: i64 = (props.throw_lookback_us);
         props_throw_boost_permille: i64 = (props.throw_boost_permille);
+        props_throw_boost_up_permille: i64 = (props.throw_boost_up_permille);
         props_bat_grip_mm: Vector3i = (props.bat_grip);
         props_punch_window_us: i64 = (props.punch_window_us);
         props_throw_min_speed_mm_s: i64 = (props.throw_min_speed_mm_s);
@@ -218,8 +219,9 @@ tunables! {
         enemy_bullet_speed_mm_s: i64 = (enemies.bullet_speed_mm_s);
         enemy_chest_drop_mm: i64 = (enemies.chest_drop_mm);
         enemy_replan_us: i64 = (enemies.replan_us);
-        enemy_drop_up_mm_s: i64 = (enemies.drop_up_mm_s);
-        enemy_drop_toward_mm_s: i64 = (enemies.drop_toward_mm_s);
+        enemy_drop_flight_us: i64 = (enemies.drop_flight_us);
+        enemy_drop_ahead_mm: i64 = (enemies.drop_ahead_mm);
+        enemy_drop_below_eyes_mm: i64 = (enemies.drop_below_eyes_mm);
     }
     "Flow" {
         flow_first_wave_delay_us: i64 = (flow.first_wave_delay_us);

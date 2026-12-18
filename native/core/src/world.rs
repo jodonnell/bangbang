@@ -53,7 +53,7 @@ use crate::enemy::{
     aim_frame, Act, Enemy, EnemyState, EnemyTunables, ACTIVE_ENEMY_CAPACITY, MAX_ACTIVE_ENEMIES,
     MAX_ENEMIES, MAX_ENEMY_STEPS,
 };
-use crate::fixed::{div_round, saturate_i32, Frame, Motion, Vec3, DIR_ONE};
+use crate::fixed::{div_round, saturate_i32, Frame, Motion, Vec3, DIR_ONE, US_PER_S};
 use crate::level::{FlowTunables, LevelDesc};
 use crate::prop::{
     bounce, nearest_in_reach, release_spin, Flight, Hand, Prop, PropShape, PropState, PropTunables,
@@ -937,7 +937,9 @@ impl World {
             .peak_velocity(t.throw_window_us, t.throw_lookback_us);
         let thrown = peak.length() >= t.throw_min_speed_mm_s;
         let mut velocity = if thrown {
-            peak.scale(t.throw_boost_permille.into(), 1_000)
+            let up = Vec3::new(0, peak.y.max(0), 0);
+            (peak - up).scale(t.throw_boost_permille.into(), 1_000)
+                + up.scale(t.throw_boost_up_permille.into(), 1_000)
         } else {
             hs.tracker.velocity(t.throw_window_us)
         };
@@ -1389,19 +1391,25 @@ impl World {
         self.rebuild_targets();
     }
 
-    /// An enemy's gun leaves its hand: it falls from where it is, popped up towards the player if
-    /// `toss` (its owner died), straight down otherwise (dropped empty).
+    /// An enemy's gun leaves its hand: if `toss` (its owner died) it flies to the player's front on
+    /// an arc, to be caught; otherwise (dropped empty) it falls straight down.
     fn drop_gun(&mut self, prop: usize, toss: bool) {
         let t = self.tunables;
         let p = self.props[prop];
-        let mut velocity = Vec3::ZERO;
-        if toss {
-            let flat = Vec3::new(self.eyes.x - p.pos.x, 0, self.eyes.z - p.pos.z);
-            velocity = flat.with_length(t.enemies.drop_toward_mm_s)
-                + Vec3::new(0, t.enemies.drop_up_mm_s, 0);
-        }
         let radius = t.props.shape(p.kind).radius_mm;
         let origin = push_out(&self.level.boxes, p.pos, radius);
+        let velocity = if toss {
+            let time_us = i64::from(t.enemies.drop_flight_us.max(1));
+            let away = Vec3::new(origin.x - self.eyes.x, 0, origin.z - self.eyes.z);
+            // A gun nearer than that point only goes up and down.
+            let ahead = away.with_length(t.enemies.drop_ahead_mm.min(away.length()));
+            let catch_at = self.eyes + ahead - Vec3::new(0, t.enemies.drop_below_eyes_mm, 0);
+            // The straight way there, plus the rise that gravity takes back: ½·g·t.
+            (catch_at - origin).scale(US_PER_S, time_us)
+                + Vec3::new(0, t.props.gravity_mm_s2, 0).scale(time_us, 2 * US_PER_S)
+        } else {
+            Vec3::ZERO
+        };
         let frame = Frame::new(origin, p.axis, Vec3::new(0, DIR_ONE, 0));
         let p = &mut self.props[prop];
         p.pos = origin;
@@ -2486,6 +2494,7 @@ mod tests {
         let v = Vec3::new(0, 3_000, -2_000);
         let mut t = real_time();
         t.props.throw_boost_permille = 1_000;
+        t.props.throw_boost_up_permille = 1_000;
         let (world, events, _) = throw(t, from, v, Vec3::ZERO);
         assert!(events.contains(&Event::Threw {
             hand: Hand::Right,
@@ -2532,7 +2541,10 @@ mod tests {
         let g = WorldTunables::default().props.gravity_mm_s2;
         // The same throw at real time and in slow time; then 0.6 s of real time standing still.
         let mut flown = Vec::new();
-        for tunables in [real_time(), WorldTunables::default()] {
+        for mut tunables in [real_time(), WorldTunables::default()] {
+            // No boost: the arc stays clear of the room.
+            tunables.props.throw_boost_permille = 1_000;
+            tunables.props.throw_boost_up_permille = 1_000;
             let (mut world, _, released_at) = throw(tunables, from, v, Vec3::ZERO);
             let mut rig = Rig::new();
             rig.pos[RIGHT] = from + v.travel(i64::from(TICK) * 12);
@@ -3470,10 +3482,11 @@ mod tests {
         };
         let (f, lethal) = released(real_time(), v);
         assert!(lethal);
-        let boosted = v.scale(1_800, 1_000);
-        assert!((f.velocity - boosted).length() <= 54, "{:?}", f.velocity);
+        let boosted = Vec3::new(0, 1_800, -7_500);
+        assert!((f.velocity - boosted).length() <= 75, "{:?}", f.velocity);
         let mut t = real_time();
         t.props.throw_boost_permille = 1_000;
+        t.props.throw_boost_up_permille = 1_000;
         let (f, _) = released(t, v);
         assert!((f.velocity - v).length() <= 30, "{:?}", f.velocity);
         // The hand's own speed decides, not the boosted one: 1.2 m/s is still a drop.
