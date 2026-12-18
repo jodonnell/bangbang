@@ -35,6 +35,16 @@ pub fn requestable_refresh_rate(available: &[f32], target: f32) -> Option<f32> {
         .find(|rate| (rate - target).abs() < 0.5)
 }
 
+/// Whether the renderer (Godot's rendering method, `mobile`, with or without its driver) foveates
+/// through the viewport's variable rate shading: Godot 4.7.2's Mobile renderer attaches OpenXR's
+/// density map only when the viewport's `vrs_mode` is XR (`render_forward_mobile.cpp`), and
+/// `OpenXRInterface.foveation_level` reads as set either way. Compatibility foveates its OpenGL
+/// swapchains without it.
+#[must_use]
+pub fn foveates_through_vrs(renderer: &str) -> bool {
+    renderer.split_whitespace().next() == Some("mobile")
+}
+
 /// One tick (µs) for a display refreshing at `refresh_hz`: its period, rounded to the nearest
 /// microsecond. An implausible rate (0, negative, not finite, under 30 or over 1000 Hz) gives the
 /// target rate's period.
@@ -149,6 +159,15 @@ fn refreshes(elapsed_ns: i64, period_ns: i64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_mobile_foveates_through_the_viewport() {
+        assert!(foveates_through_vrs("mobile"));
+        assert!(foveates_through_vrs("mobile (vulkan)"));
+        assert!(!foveates_through_vrs("gl_compatibility"));
+        assert!(!foveates_through_vrs("gl_compatibility (opengl3)"));
+        assert!(!foveates_through_vrs(""));
+    }
 
     #[test]
     fn picks_the_runtimes_value_for_the_target() {

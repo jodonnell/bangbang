@@ -32,7 +32,7 @@
 //! [`MAX_TARGETS`] targets): the props (at most [`MAX_PROPS`]) are scanned twice (grab search for a
 //! pressing hand, flight for the flying ones); a flying prop sweeps against the walls, two hands
 //! and the live foes (two shapes per enemy); punches sweep two probes per hand against them. The
-//! enemies (at most [`MAX_ACTIVE_ENEMIES`] alive) each do a few timer compares and one position
+//! enemies (at most [`MAX_ACTIVE_ENEMIES`] alive, or the level's own cap) each do a few timer compares and one position
 //! interpolation a tick, a re-plan (a direction, maybe a new leg) every `replan_us` of world time,
 //! staggered, and a shot's spawn when they fire. The wave check walks the [`MAX_ENEMIES`] slots.
 
@@ -41,8 +41,8 @@ use std::hash::{Hash, Hasher};
 use crate::bullet::{Bullet, BulletHit, BulletPool, Struck, Target, Team, MAX_BULLETS};
 use crate::clock::{Poses, TimeTunables, WorldClock};
 use crate::enemy::{
-    aim_frame, Act, Enemy, EnemyState, EnemyTunables, MAX_ACTIVE_ENEMIES, MAX_ENEMIES,
-    MAX_ENEMY_STEPS,
+    aim_frame, Act, Enemy, EnemyState, EnemyTunables, ACTIVE_ENEMY_CAPACITY, MAX_ACTIVE_ENEMIES,
+    MAX_ENEMIES, MAX_ENEMY_STEPS,
 };
 use crate::fixed::{Frame, Vec3, DIR_ONE};
 use crate::level::{FlowTunables, LevelDesc};
@@ -59,11 +59,12 @@ use crate::weapon::{
 pub const MAX_SHOTS_PER_TICK: usize = 8;
 /// How many foes (things the player kills) there can be: the turret fixture and the enemies.
 pub const MAX_FOES: usize = 1 + MAX_ENEMIES;
-/// The most foes alive at once: the turret and the active enemies.
-const MAX_LIVE_FOES: usize = 1 + MAX_ACTIVE_ENEMIES;
+/// The most foes alive at once: the turret and the active enemies (at any level's cap).
+const MAX_LIVE_FOES: usize = 1 + ACTIVE_ENEMY_CAPACITY;
 /// The most targets bullets are swept against: the player's head and torso, a held prop per hand,
-/// the turret, and each active enemy's head and torso.
-pub const MAX_TARGETS: usize = 2 + 2 + 1 + 2 * MAX_ACTIVE_ENEMIES;
+/// the turret, and each active enemy's head and torso (at any level's cap; only the live ones are
+/// swept).
+pub const MAX_TARGETS: usize = 2 + 2 + 1 + 2 * ACTIVE_ENEMY_CAPACITY;
 /// The most events one hand's actions write in a tick: a grab or a release, a shot or a click,
 /// one refusal per pellet, a punch per live foe, and the late rounds of a burst (each a shot plus,
 /// per pellet, a hit or a refusal).
@@ -81,14 +82,15 @@ const FLOW_EVENTS: usize = 4;
 /// - both hands' events,
 /// - one event per prop (caught, bounced, landed or hitting a foe),
 /// - each foe killed, once,
-/// - each active enemy's events (spawns are capped by the active cap),
+/// - each active enemy's events (spawns are capped by the active cap, at most
+///   [`ACTIVE_ENEMY_CAPACITY`] in any level),
 /// - the player's death, once, and the flow's events.
 pub const MAX_EVENTS_PER_TICK: usize = MAX_BULLETS
     + 2 * MAX_SHOTS_PER_TICK
     + 2 * EVENTS_PER_HAND
     + MAX_PROPS
     + MAX_FOES
-    + MAX_ACTIVE_ENEMIES * EVENTS_PER_ENEMY
+    + ACTIVE_ENEMY_CAPACITY * EVENTS_PER_ENEMY
     + 1
     + FLOW_EVENTS;
 
@@ -649,6 +651,15 @@ impl World {
         (self.wave, self.wave_at_us)
     }
 
+    /// How many enemies may be alive at once: the level's own cap (`LevelDesc::max_active`,
+    /// clamped to 1..=[`ACTIVE_ENEMY_CAPACITY`]) or [`MAX_ACTIVE_ENEMIES`].
+    #[must_use]
+    pub fn active_cap(&self) -> usize {
+        self.level
+            .max_active
+            .map_or(MAX_ACTIVE_ENEMIES, |n| n.clamp(1, ACTIVE_ENEMY_CAPACITY))
+    }
+
     /// The start object's centre while it can be grabbed (in every phase but Playing).
     #[must_use]
     pub fn start_object(&self) -> Option<Vec3> {
@@ -690,6 +701,80 @@ impl World {
         self.target_ids[..self.target_count].hash(&mut h);
         self.carried_action.hash(&mut h);
         h.finish()
+    }
+
+    /// **Stress only** (`game_core::stress`, the renderer A/B's soak): fires a bullet from
+    /// `from` at `velocity` (mm/s) for `team`, outside any gun's rules. It flies from the next step
+    /// on. Returns its slot, or `None` with every slot in use. Writes no event.
+    pub fn stress_fire(&mut self, from: Vec3, velocity: Vec3, team: Team) -> Option<usize> {
+        self.bullets.spawn(from, velocity, team).ok()
+    }
+
+    /// **Stress only**: kills enemy `i` as a shot to the head would (pushed away from the player
+    /// at 10 m/s): one `EnemyKilled` event, its gun tossed. Returns whether it was alive.
+    pub fn stress_kill(&mut self, i: usize, events: &mut Vec<Event>) -> bool {
+        if !self.foe_alive(Foe::Enemy(i)) {
+            return false;
+        }
+        let e = &self.enemies[i];
+        let at = e.pos + Vec3::new(0, self.tunables.enemies.head_height_mm, 0);
+        let away = Vec3::new(e.pos.x - self.eyes.x, 0, e.pos.z - self.eyes.z);
+        let impulse = match away.with_length(10_000) {
+            Vec3::ZERO => Vec3::new(0, 0, -10_000),
+            v => v,
+        };
+        self.kill(Foe::Enemy(i), KillCause::Shot, at, impulse, events);
+        true
+    }
+
+    /// **Stress only**: brings dead (or waiting) enemy `i` back in at its doorway now, its gun
+    /// back in its hand with full ammo (taken from wherever it lies, or from a hand), walking its
+    /// path again: `EnemySpawned`. Within the level's active cap and while Playing only. Returns
+    /// whether it came back.
+    pub fn stress_respawn(&mut self, i: usize, events: &mut Vec<Event>) -> bool {
+        let active = self.enemies().iter().filter(|e| e.is_active()).count();
+        if i >= self.enemy_count
+            || self.enemies[i].is_active()
+            || self.phase != Phase::Playing
+            || active >= self.active_cap()
+        {
+            return false;
+        }
+        let spawn = &self.level.enemies[i];
+        let doorway = self.level.doorway_of(spawn);
+        let gun = self.enemy_gun_slot(i);
+        if let Some(g) = gun {
+            let kind = self.props[g].kind;
+            let full = kind
+                .gun()
+                .map_or(Gun::default(), |k| Gun::new(self.tunables.guns.stats(k)));
+            for hand in &mut self.hands {
+                if hand.held == Some(g) {
+                    hand.held = None;
+                    hand.prev_tip = None;
+                }
+            }
+            let mut p = Prop::resting(kind, doorway, Vec3::new(0, 0, 1), full);
+            p.state = PropState::Carried { enemy: i };
+            self.props[g] = p;
+        }
+        let now = self.clock.now_us();
+        let spawn = &self.level.enemies[i];
+        self.enemies[i] = Enemy::waiting(spawn.kind, gun, doorway);
+        self.enemies[i].spawn(now, &spawn.path, i, &self.tunables.enemies);
+        events.push(Event::EnemySpawned { enemy: i });
+        self.rebuild_targets();
+        true
+    }
+
+    /// The prop slot of enemy `i`'s own gun (as [`World::restart`] hands them out), if it is armed.
+    fn enemy_gun_slot(&self, i: usize) -> Option<usize> {
+        self.level.enemies.get(i)?.kind.gun()?;
+        let before = self.level.enemies[..i]
+            .iter()
+            .filter(|e| e.kind.gun().is_some())
+            .count();
+        Some(self.level_props + before)
     }
 
     /// In Won or Dead: notes the grip buttons and says whether a hand just pressed its grip on
@@ -1348,8 +1433,9 @@ impl World {
     /// Brings in the current wave's enemies whose time has come, while there is room.
     fn spawn_due(&mut self, tick_start: i64, now: i64, events: &mut Vec<Event>) {
         let mut active = self.enemies().iter().filter(|e| e.is_active()).count();
+        let cap = self.active_cap();
         for i in 0..self.enemy_count {
-            if active >= MAX_ACTIVE_ENEMIES {
+            if active >= cap {
                 return;
             }
             let spawn = &self.level.enemies[i];

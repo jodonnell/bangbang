@@ -4,11 +4,15 @@
 #
 # It pretends the headset is worn (the virtual proximity sensor closed, so the runtime keeps the
 # app awake), pushes the soak flag file (files/soak.json, the app's user://soak.json:
-# {"seconds": N[, "schedule": NAME]}, game_core::soak), launches the app, waits for the end line in
-# the stream the launch writes (files/device_logs/stream_<launch time>.jsonl), copies that stream
-# into DEVICE_LOGS and writes its path to SOAK_STREAM_FILE. The app reads and deletes the flag at
-# start, plays the schedule for N seconds of display time with the frame stream on, writes the end
-# line and quits.
+# {"seconds": N[, "schedule": NAME][, display switches]}, game_core::soak), launches the app, waits
+# for the end line in the stream the launch writes (files/device_logs/stream_<launch time>.jsonl),
+# copies that stream into DEVICE_LOGS and writes its path to SOAK_STREAM_FILE. The app reads and
+# deletes the flag at start, plays the schedule for N seconds of display time with the frame stream
+# on, writes the end line and quits. Then it saves the runtime's VrApi lines since the launch
+# (`logcat -d -v epoch -s VrApi -T <launch>`: FPS, Stale, GPU%, the CPU and GPU levels, App ms)
+# beside the stream as stream_<launch time>.vrapi.log, which `make drops` summarises; a failed or
+# empty capture is reported and never fails the soak (the log buffer may have rolled over on a
+# long one).
 #
 # It does not pause the guardian. A headset lying in a dark room (or not worn) may show a Guardian
 # dialog that takes the app's focus: the app then stops processing frames altogether (on the Quest 3
@@ -17,12 +21,16 @@
 # the launch before the app reads the flag. Soak in a lit room or with the headset worn.
 #
 # On every exit, failure, Ctrl-C and TERM included, it puts the proximity sensor back as it found
-# it (a restore counts only when adb reads the old state back; otherwise it fails and prints the
+# it, or to DISABLED if it found it CLOSE, the state a failed restore leaves (a restore counts only when adb reads the old state back; otherwise it fails and prints the
 # command that restores it), removes the flag file if the app never read it, and stops the app if
 # the run did not finish. It overwrites nothing in DEVICE_LOGS.
 #
 # Environment: ADB, PACKAGE, DEVICE_LOGS, SOAK_STREAM_FILE (required); SOAK_SECONDS (the soak's
-# length, 1 to 86400, default 60); SOAK_SCHEDULE (a schedule's name, default the app's own);
+# length, 1 to 86400, default 60); SOAK_SCHEDULE (a schedule's name: bot, stress or demo; default
+# the app's own, the bot); the display switches, for this launch only (pfp's MSAA/RES and its
+# fovea/fovoff), each left at the project's setting when empty: MSAA (off, 2 or 4), RES (the render
+# scale, 0.5 to 2.0, e.g. 1.0 or 1.2), FOVEATION (the fixed foveation level, 0 to 3; dynamic
+# foveation goes off with it unless FOVEATION_DYNAMIC says on) and FOVEATION_DYNAMIC (on or off);
 # ACTIVITY; SOAK_TIMEOUT (s, default 1.5 × the soak plus 2 min), SOAK_POLL (s between polls, 5) and
 # SOAK_STALL (s without a new line before it warns, 30).
 set -uo pipefail
@@ -46,7 +54,31 @@ prox_broadcast=com.oculus.vrpowermanager
 	fail "SOAK_SECONDS must be a whole number of seconds from 1 to 86400, not '$seconds'"
 [ -z "$schedule" ] || [[ "$schedule" =~ ^[a-z_]{1,32}$ ]] ||
 	fail "SOAK_SCHEDULE must be a schedule's name (lower-case letters and _), not '$schedule'"
-flag_json="{\"seconds\": $seconds${schedule:+, \"schedule\": \"$schedule\"}}"
+# The display switches, by the flag's keys (game_core::soak::DISPLAY_KEYS).
+switches=""
+case "${MSAA:-}" in
+off) switches="$switches, \"msaa\": 0" ;;
+2 | 4) switches="$switches, \"msaa\": $MSAA" ;;
+"") ;;
+*) fail "MSAA must be off, 2, 4 or empty, not '$MSAA'" ;;
+esac
+if [ -n "${RES:-}" ]; then
+	[[ "$RES" =~ ^[0-9](\.[0-9]{1,3})?$ ]] && awk -v r="$RES" 'BEGIN { exit !(r >= 0.5 && r <= 2.0) }' ||
+		fail "RES must be a render scale from 0.5 to 2.0 (e.g. 1.0 or 1.2), not '$RES'"
+	switches="$switches, \"render_scale\": $RES"
+fi
+case "${FOVEATION:-}" in
+0 | 1 | 2 | 3) switches="$switches, \"foveation\": $FOVEATION" ;;
+"") ;;
+*) fail "FOVEATION must be a level from 0 to 3 or empty, not '$FOVEATION'" ;;
+esac
+case "${FOVEATION_DYNAMIC:-}" in
+on) switches="$switches, \"foveation_dynamic\": true" ;;
+off) switches="$switches, \"foveation_dynamic\": false" ;;
+"") [ -n "${FOVEATION:-}" ] && switches="$switches, \"foveation_dynamic\": false" ;;
+*) fail "FOVEATION_DYNAMIC must be on, off or empty, not '$FOVEATION_DYNAMIC'" ;;
+esac
+flag_json="{\"seconds\": $seconds${schedule:+, \"schedule\": \"$schedule\"}$switches}"
 timeout=${SOAK_TIMEOUT:-$((seconds * 3 / 2 + 120))}
 
 dev() { "$ADB" shell "$@" | tr -d '\r'; }
@@ -62,6 +94,7 @@ prox_action() {
 }
 
 prox_was=""
+prox_left=""
 flag_pushed=""
 launched=""
 finished=""
@@ -89,7 +122,11 @@ cleanup() {
 	if [ -n "$prox_was" ]; then
 		if dev am broadcast -a "$prox_broadcast.$(prox_action "$prox_was")" > /dev/null && now=$(prox_state) &&
 			[ "$now" = "$prox_was" ]; then
-			say "proximity sensor back as it was ($now)"
+			if [ -n "$prox_left" ]; then
+				say "proximity sensor back on ($now): it was already off (CLOSE) before this run, probably left so by an earlier one"
+			else
+				say "proximity sensor back as it was ($now)"
+			fi
 		else
 			say "could not put the proximity sensor back to $prox_was"
 			restore_failed=1
@@ -114,6 +151,12 @@ rm -f "$SOAK_STREAM_FILE"
 # Worn, as far as the runtime can tell: an unworn headset sleeps and pauses the app.
 prox_was=$(prox_state)
 [ -n "$prox_was" ] || fail "cannot read the headset's virtual proximity state"
+# Already off: most likely what a failed restore left behind, so not the state to go back to.
+if [ "$prox_was" = CLOSE ]; then
+	prox_left=1
+	prox_was=DISABLED
+	say "the proximity sensor was already off (CLOSE), probably left so by an earlier run; it goes back to DISABLED after this one"
+fi
 dev am broadcast -a "$prox_broadcast.prox_close" > /dev/null
 [ "$(prox_state)" = CLOSE ] || fail "the proximity sensor did not switch off"
 say "proximity sensor off (it was $prox_was); headset $(dev dumpsys power | sed -n 's/^ *mWakefulness=//p')"
@@ -121,7 +164,7 @@ say "proximity sensor off (it was $prox_was); headset $(dev dumpsys power | sed 
 dev am force-stop "$PACKAGE"
 start=$(dev date +%s)
 [ -n "$start" ] || fail "cannot read the headset's clock"
-printf '%s\n' "$flag_json" | "$ADB" shell "run-as $PACKAGE sh -c 'cat > $flag'"
+printf '%s\n' "$flag_json" | "$ADB" shell "run-as $PACKAGE sh -c 'mkdir -p files && cat > $flag'"
 flag_pushed=1
 [ "$(app cat "$flag")" = "$flag_json" ] || fail "the flag file did not reach the app's files"
 dev am start -n "$PACKAGE/$activity" > /dev/null || fail "cannot launch $PACKAGE"
@@ -135,9 +178,11 @@ newest_stream() {
 }
 # Whether the stream has a line matching $1 (a grep pattern without quotes: adb's shell parses it
 # again).
-has() { [ "$(app grep -c "$1" "$logs/$stream")" != 0 ]; }
+# Only a positive count is a match: a failed adb call answers nothing, which says nothing.
+has() { [[ "$(app grep -c "$1" "$logs/$stream")" =~ ^[1-9][0-9]*$ ]]; }
 stream=""
 seen_running=""
+soak_seen=""
 last_lines=-1
 last_change=$launched
 last_line=""
@@ -156,8 +201,13 @@ while :; do
 		lines=${lines:-0}
 		# The soak line comes before the first frame row: rows without it mean the app refused the
 		# flag (its reason is in make quest-log).
-		has 'kind.:.soak' || ! has "'.f.:[0-9]'" ||
-			fail "the launch streams frames but started no soak: did it refuse the flag? (make quest-log)"
+		# Only an answered count of 0 says so: a failed adb call answers nothing.
+		if [ -z "$soak_seen" ] && has "'.f.:[0-9]'"; then
+			case "$(app grep -c 'kind.:.soak' "$logs/$stream")" in
+			0) fail "the launch streams frames but started no soak: did it refuse the flag? (make quest-log)" ;;
+			[1-9]*) soak_seen=1 ;;
+			esac
+		fi
 		if [ "$lines" != "$last_lines" ]; then
 			last_lines=$lines
 			last_change=$now
@@ -196,6 +246,20 @@ dest="$DEVICE_LOGS/$stream"
 "$ADB" exec-out run-as "$PACKAGE" cat "$logs/$stream" > "$dest.part" || fail "cannot copy $stream"
 got=$(wc -c < "$dest.part" | tr -d ' ')
 [ "$got" = "$size" ] || fail "copied $got of $size bytes of $stream (left in $dest.part)"
+grep -q '"kind":"end"' "$dest.part" || fail "the copy of $stream has no end line (left in $dest.part)"
 mv "$dest.part" "$dest" || fail "cannot move $dest.part"
+
+# The runtime's VrApi lines since the launch (by the headset's clock), beside the stream.
+vrapi="${dest%.jsonl}.vrapi.log"
+if [ -e "$vrapi" ]; then
+	say "$vrapi is already there; not overwriting it (no VrApi capture)"
+elif "$ADB" logcat -d -v epoch -s VrApi -T "$start.000" > "$vrapi.part" 2> /dev/null &&
+	lines=$(grep -c 'VrApi.*FPS=' "$vrapi.part") && [ "$lines" -gt 0 ]; then
+	mv "$vrapi.part" "$vrapi"
+	say "VrApi: $lines lines in $vrapi"
+else
+	rm -f "$vrapi.part"
+	say "VrApi: no lines captured (the log buffer may have rolled over); the soak stands"
+fi
 echo "$dest" > "$SOAK_STREAM_FILE"
 say "soak over: stream $dest"

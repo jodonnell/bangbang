@@ -15,6 +15,9 @@
 //!   win, death, restart).
 //! - `pose`: the bridge's float boundary: headset poses (metres, floats) to a tick's integer input.
 //! - `bot`: a scripted player that plays the level through, for tests and headset soaks.
+//! - `stress`: the stress schedule: the content caps (enemies, bullets, bursts) held at once on
+//!   the stress level, for the renderer A/B and soaks.
+//! - `vrapi`: reads the Quest runtime's once-a-second `VrApi` log lines a soak captures.
 //! - `frame_stream`: the per-frame stream's rows and lines, and the queue the main thread hands
 //!   them to a writer through.
 //! - `drops`: the drops report over a stream (`make drops`, `src/bin/drops.rs`).
@@ -37,5 +40,7 @@ pub mod pose;
 pub mod prop;
 pub mod shape;
 pub mod soak;
+pub mod stress;
+pub mod vrapi;
 pub mod weapon;
 pub mod world;

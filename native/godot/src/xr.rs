@@ -3,9 +3,10 @@
 //! only (project.godot), so on the desktop and in headless runs the interface exists but never
 //! initializes, and `start` does nothing.
 
-use game_core::display::{requestable_refresh_rate, TARGET_REFRESH_HZ};
+use game_core::display::{foveates_through_vrs, requestable_refresh_rate, TARGET_REFRESH_HZ};
 use godot::classes::display_server::VSyncMode;
-use godot::classes::{DisplayServer, OpenXrInterface, Viewport, XrServer};
+use godot::classes::viewport::VrsMode;
+use godot::classes::{DisplayServer, OpenXrInterface, RenderingServer, Viewport, XrServer};
 use godot::prelude::*;
 
 /// Godot's OpenXR interface, when this build has one (initialized or not).
@@ -17,7 +18,8 @@ pub(crate) fn openxr() -> Option<Gd<OpenXrInterface>> {
 }
 
 /// Switches `viewport` to the headset when OpenXR initialized at startup, and returns the
-/// interface; `None` (and nothing changed) without one.
+/// interface; `None` (and nothing changed) without one. Under the Mobile renderer the viewport also
+/// takes the XR VRS mode, without which it applies no foveation (`foveates_through_vrs`).
 pub(crate) fn start(viewport: &mut Gd<Viewport>) -> Option<Gd<OpenXrInterface>> {
     let interface = openxr()?;
     if !interface.is_initialized() {
@@ -26,6 +28,10 @@ pub(crate) fn start(viewport: &mut Gd<Viewport>) -> Option<Gd<OpenXrInterface>> 
     // The headset's compositor paces frames; the window's vsync would add a second wait.
     DisplayServer::singleton().window_set_vsync_mode(VSyncMode::DISABLED);
     viewport.set_use_xr(true);
+    let renderer = RenderingServer::singleton().get_current_rendering_method();
+    if foveates_through_vrs(&renderer.to_string()) {
+        viewport.set_vrs_mode(VrsMode::XR);
+    }
     Some(interface)
 }
 

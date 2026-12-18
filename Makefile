@@ -10,7 +10,8 @@ GD_FILES = $$(find . -name '*.gd' -not -path './build/*' -not -path './.godot/*'
 .PHONY: run native-lib native-test native-lint native-format format check-format lint \
 	import check-warnings test smoke screenshots validate windows rename \
 	android-template openxr-vendors quest-apk quest-install quest-log check-headset-lock \
-	check-quest-export quest-reports quest-soak drops check-drops check-quest-soak
+	check-quest-export quest-reports quest-soak drops check-drops check-quest-soak renderer-ab \
+	check-renderer-ab
 
 ## Names a project made from the template: make rename NAME=my-game
 rename:
@@ -79,7 +80,7 @@ screenshots: native-lib
 
 ## The gate for every change.
 validate: native-lint native-test check-format lint check-warnings test smoke check-headset-lock \
-	check-quest-export check-drops check-quest-soak
+	check-quest-export check-drops check-quest-soak check-renderer-ab
 	@echo "validate: all checks passed"
 
 ## The Quest build (README *Quest build*; not part of validate, needs the Android SDK and NDK).
@@ -87,9 +88,20 @@ ADB ?= $(HOME)/Library/Android/sdk/platform-tools/adb
 GODOT_TEMPLATES ?= $(HOME)/Library/Application Support/Godot/export_templates/4.7.2.stable
 ## JDK 17 for Godot's Gradle build: keg-only in Homebrew, so off the PATH; passed as JAVA_HOME.
 QUEST_JDK ?= /opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
-QUEST_PRESET := Quest
-QUEST_PACKAGE := com.bangbang.superhot
-QUEST_APK := build/quest/game-quest-debug.apk
+QUEST_PACKAGE := com.bangbang.clockjam
+## The Quest build's renderer: compatibility (OpenGL ES, preset "Quest", the default) or mobile
+## (Vulkan, preset "Quest Mobile": the same project, launched with `--rendering-method mobile
+## --rendering-driver vulkan` from the preset's command line, which quest-apk checks the APK
+## carries). Both install as the same app; make renderer-ab compares them.
+RENDERER ?= compatibility
+MOBILE_ARGS := --rendering-method mobile --rendering-driver vulkan
+QUEST_APK_compatibility := build/quest/game-quest-debug.apk
+QUEST_APK_mobile := build/quest/game-quest-mobile-debug.apk
+QUEST_PRESET := $(if $(filter mobile,$(RENDERER)),Quest Mobile,Quest)
+QUEST_APK := $(QUEST_APK_$(RENDERER))
+ifeq ($(QUEST_APK),)
+$(error RENDERER must be compatibility or mobile, not '$(RENDERER)')
+endif
 ## Every adb command here but quest-log's runs under the headset lock that pfp's checkouts take too
 ## (tools/with_headset_lock.sh; HEADSET_LOCK_DIR moves it). Godot's editor polls adb on its own
 ## (README *Quest build*).
@@ -128,8 +140,9 @@ openxr-vendors: native-lib
 	$(HEADSET_LOCK) env GODOT="$(GODOT)" tools/run_godot.sh vendors-import --import
 	printf "%s" "$(OPENXR_VENDORS_VERSION)" > $(OPENXR_VENDORS_DIR)/.version
 
-## The Quest debug APK ($(QUEST_APK)): the extension and the OpenXR layer for Android, the Gradle
-## template and the vendors plugin when missing, then the export, which tools/quest_export.sh checks.
+## The Quest debug APK ($(QUEST_APK); RENDERER=mobile: the Vulkan one): the extension and the
+## OpenXR layer for Android, the Gradle template and the vendors plugin when missing, then the
+## export, which tools/quest_export.sh checks.
 ## JAVA_HOME reaches Gradle; the Android SDK path and the debug keystore come from Godot's editor
 ## settings.
 quest-apk:
@@ -141,9 +154,10 @@ quest-apk:
 		|| $(MAKE) --no-print-directory openxr-vendors GODOT="$(GODOT)"
 	@# Under the headset lock: Godot's Android export plugin runs adb itself (it polls for devices;
 	@# project.godot's [editor_overrides] keeps it from running adb kill-server at exit).
-	$(HEADSET_LOCK) env JAVA_HOME="$(QUEST_JDK)" GODOT="$(GODOT)" tools/quest_export.sh "$(QUEST_PRESET)" $(QUEST_APK) build/logs/quest-export.log
+	$(HEADSET_LOCK) env JAVA_HOME="$(QUEST_JDK)" GODOT="$(GODOT)" QUEST_ARGS="$(if $(filter mobile,$(RENDERER)),$(MOBILE_ARGS))" \
+		tools/quest_export.sh "$(QUEST_PRESET)" $(QUEST_APK) build/logs/quest-export-$(RENDERER).log
 
-## Builds, installs and launches the APK on the headset (USB), under the headset lock, then waits up
+## Builds, installs and launches the APK (RENDERER's) on the headset (USB), under the headset lock, then waits up
 ## to 15 s for the app's process. An unworn headset can hold the launch (a Guardian dialog), which is
 ## reported, not failed: the install stands.
 quest-install: quest-apk
@@ -185,19 +199,27 @@ quest-reports:
 	ls -l "$(DEVICE_LOGS)"
 
 ## One unattended soak of the installed build (tools/quest_soak.sh, under the headset lock): the
-## proximity sensor closed, the soak flag pushed, the app launched; it plays its schedule (the rig's
-## sway until the game has a world) for SOAK_SECONDS of display time with the frame stream on, writes
-## the end line and quits; the stream is pulled into $(DEVICE_LOGS) and the sensor put back. Then
-## `make drops` on it. SOAK_SCHEDULE names another schedule; SOAK_MAX_LATE=N gates the soak on at
-## most N late frames after the startup grace and at least 600 timed frames (no gate by default).
-## The app can't finish a soak behind a Guardian dialog (a dark room, an unworn headset): it stops
+## proximity sensor closed, the soak flag pushed, the app launched; it plays its schedule for
+## SOAK_SECONDS of display time with the frame stream on, writes the end line and quits; the stream
+## and the runtime's VrApi lines are pulled into $(DEVICE_LOGS) and the sensor put back. Then
+## `make drops` on it. SOAK_SCHEDULE: bot (the app's default: the bot plays the arena in a loop),
+## stress (the stress level at the content caps) or demo. Display switches for that launch only:
+## MSAA=off|2|4, RES=0.5..2.0 (render scale), FOVEATION=0..3 (fixed: dynamic off unless
+## FOVEATION_DYNAMIC=on), FOVEATION_DYNAMIC=on|off. SOAK_MAX_LATE=N gates the soak on at most N
+## late frames after the startup grace and at least 600 timed frames (no gate by default). The app
+## can't finish a soak behind a Guardian dialog (a dark room, an unworn headset): it stops
 ## processing, writes no end line, and the tool times out.
 SOAK_SECONDS ?= 60
 SOAK_SCHEDULE ?=
 SOAK_MAX_LATE ?=
+MSAA ?=
+RES ?=
+FOVEATION ?=
+FOVEATION_DYNAMIC ?=
+SOAK_SWITCHES = MSAA="$(MSAA)" RES="$(RES)" FOVEATION="$(FOVEATION)" FOVEATION_DYNAMIC="$(FOVEATION_DYNAMIC)"
 quest-soak:
 	mkdir -p build/logs
-	$(HEADSET_LOCK) env ADB="$(ADB)" PACKAGE="$(QUEST_PACKAGE)" DEVICE_LOGS="$(DEVICE_LOGS)" SOAK_SECONDS="$(SOAK_SECONDS)" SOAK_SCHEDULE="$(SOAK_SCHEDULE)" SOAK_STREAM_FILE=build/logs/quest-soak.stream tools/quest_soak.sh
+	$(HEADSET_LOCK) env ADB="$(ADB)" PACKAGE="$(QUEST_PACKAGE)" DEVICE_LOGS="$(DEVICE_LOGS)" SOAK_SECONDS="$(SOAK_SECONDS)" SOAK_SCHEDULE="$(SOAK_SCHEDULE)" $(SOAK_SWITCHES) SOAK_STREAM_FILE=build/logs/quest-soak.stream tools/quest_soak.sh
 	$(MAKE) --no-print-directory drops DROPS_STREAM="$$(cat build/logs/quest-soak.stream)" $(if $(SOAK_MAX_LATE),DROPS_GATE=--max-late=$(SOAK_MAX_LATE))
 
 ## The drops report over a frame stream (game_core::drops; no Godot): DROPS_STREAM=<path>, by
@@ -218,3 +240,28 @@ check-drops:
 ## Self-test for tools/quest_soak.sh with a stub adb (tools/check_quest_soak.sh); no headset.
 check-quest-soak:
 	@tools/check_quest_soak.sh
+
+## The renderer A/B on the headset (tools/renderer_ab.sh, under the headset lock): builds both APKs
+## (Compatibility and Mobile), then RUNS soaks a side (default 3) of SOAK_SECONDS each (default
+## 120), interleaved A, B, A, B, each installing its APK first: the stress schedule
+## (AB_SCHEDULE=bot for the bot), foveation level AB_FOVEATION (default 2, dynamic off) asked of
+## both sides (a Mobile run whose viewport doesn't apply it is left out), MSAA and RES passed
+## through. Prints `drops --compare` over them: late frames a minute, the stages' medians and p97
+## (render CPU among them), the runtime's GPU%, GPU level and clock, App ms and stale frames. A lit
+## room and a headset on its charger, level, facing forward and not moved, plugged in over USB: a
+## Guardian dialog stops a soak (reported; the rest compared). Ctrl-C stops it all. Leaves the
+## Compatibility build installed. README *Frame stream and soak* has the times.
+RUNS ?= 3
+AB_SCHEDULE ?= stress
+AB_FOVEATION ?= 2
+renderer-ab:
+	$(MAKE) --no-print-directory quest-apk RENDERER=compatibility
+	$(MAKE) --no-print-directory quest-apk RENDERER=mobile
+	$(HEADSET_LOCK) env ADB="$(ADB)" PACKAGE="$(QUEST_PACKAGE)" DEVICE_LOGS="$(DEVICE_LOGS)" RUNS="$(RUNS)" \
+		SOAK_SECONDS="$(if $(filter file,$(origin SOAK_SECONDS)),120,$(SOAK_SECONDS))" SOAK_SCHEDULE="$(AB_SCHEDULE)" \
+		FOVEATION="$(AB_FOVEATION)" FOVEATION_DYNAMIC="$(FOVEATION_DYNAMIC)" MSAA="$(MSAA)" RES="$(RES)" RUSTUP_BIN="$(RUSTUP_BIN)" \
+		APK_A=$(QUEST_APK_compatibility) APK_B=$(QUEST_APK_mobile) tools/renderer_ab.sh
+
+## Self-test for tools/renderer_ab.sh with stubs (tools/check_renderer_ab.sh); no headset.
+check-renderer-ab:
+	@tools/check_renderer_ab.sh

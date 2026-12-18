@@ -33,6 +33,8 @@ pub(crate) struct FrameTick {
     pub(crate) display_ns: i64,
     /// The display's refreshes since the last frame's display time (None: no step).
     pub(crate) step: Option<u64>,
+    /// The level's phase after the tick (`frame_stream::phase_code`; None without a world).
+    pub(crate) phase: Option<u8>,
 }
 
 /// A running stream and the timings it needs from frame to frame. Not `Debug`: godot-rust's
@@ -159,6 +161,7 @@ impl Recorder {
             step: tick.step,
             tick_us: tick.tick_us,
             focus: tick.focus,
+            phase: tick.phase,
             stages,
         };
         self.stream.push(Item::Row(row));

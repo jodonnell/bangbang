@@ -70,6 +70,26 @@ fn focus_in(state: SessionState) -> Focus {
     }
 }
 
+/// The rig's transform that puts a headset at `hmd` (in the rig's space) at `head`'s position (in
+/// the world), looking along `head`'s horizontal forward: a turn about the vertical and a shift,
+/// so the headset's own pitch and roll stay (`PlayerRig::show_poses`).
+pub(crate) fn origin_for(hmd: Transform3D, head: Transform3D) -> Transform3D {
+    let flat = |basis: Basis| {
+        let forward = -basis.col_c();
+        let flat = Vector3::new(forward.x, 0.0, forward.z);
+        if flat.length_squared() < 1e-8 {
+            Vector3::FORWARD
+        } else {
+            flat.normalized()
+        }
+    };
+    let yaw = |forward: Vector3| forward.x.atan2(-forward.z);
+    // Turn the headset's heading onto the wanted one.
+    let turn = Basis::from_axis_angle(Vector3::UP, yaw(flat(hmd.basis)) - yaw(flat(head.basis)));
+    let shift = head.origin - turn * hmd.origin;
+    Transform3D::new(turn, shift)
+}
+
 /// Where the tick's input comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Source {
@@ -288,6 +308,13 @@ impl PlayerRig {
         };
     }
 
+    /// Where a soak puts the rig on the headset so the headset at `hmd` (rig space) sees from
+    /// `head` (world): `origin_for`, for the tests (no headset runs headless).
+    #[func]
+    fn xr_origin_for(hmd: Transform3D, head: Transform3D) -> Transform3D {
+        origin_for(hmd, head)
+    }
+
     /// Plays the built-in sway from the next tick on: the head drifts and both hands circle, a
     /// trigger now and then. Deterministic.
     #[func]
@@ -471,18 +498,31 @@ impl PlayerRig {
         &self.snapshot
     }
 
-    /// Shows poses that did not come from the rig's own source (the bot playing): the hands at
-    /// `hands` (left, right) and, without a headset, the camera at `head`. The next tick's own
-    /// snapshot moves them back.
+    /// Shows poses that did not come from the rig's own source (the bot or the stress schedule
+    /// playing a soak): the hands at `hands` (left, right) and the camera at `head`'s position, in
+    /// the world. Without a headset the camera takes `head` as it is. With one the camera follows
+    /// the headset, so the rig itself (the `XROrigin3D`) moves instead: turned about the vertical
+    /// so the headset looks along `head`'s horizontal forward, and shifted so the headset's eyes
+    /// sit at `head`'s position; the headset's own pitch and roll stay (a soak's headset lies on a
+    /// table). The next tick's own snapshot moves the hands back; the rig stays where it was put.
     pub(crate) fn show_poses(&mut self, head: Transform3D, hands: [Transform3D; 2]) {
-        if self.xr.is_none() {
-            if let Some(camera) = self.camera.as_mut() {
-                camera.set_transform(head);
+        let origin = match self.xr {
+            None => {
+                if let Some(camera) = self.camera.as_mut() {
+                    camera.set_transform(head);
+                }
+                Transform3D::IDENTITY
             }
-        }
+            Some(_) => {
+                let origin = origin_for(self.snapshot.head, head);
+                self.base_mut().set_transform(origin);
+                origin
+            }
+        };
+        let to_rig = origin.affine_inverse();
         for (node, transform) in self.hands.iter_mut().zip(hands) {
             if let Some(node) = node.as_mut() {
-                node.set_transform(transform);
+                node.set_transform(to_rig * transform);
             }
         }
     }

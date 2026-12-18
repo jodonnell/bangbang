@@ -3,7 +3,8 @@
 # Godot that "exports" an APK zipped from a staged folder: no Godot, Gradle or headset. A full APK
 # passes and is kept; an APK lacking the layer library, with an empty or non-ELF extension library,
 # lacking the layer manifest or the extension_list.cfg entry fails, as does an export whose log has
-# an ERROR or whose Godot fails, and each failure leaves no APK behind.
+# an ERROR or whose Godot fails, and each failure leaves no APK behind. With QUEST_ARGS (the Quest
+# Mobile preset's renderer switch) the APK must carry that command line in assets/_cl_.
 set -uo pipefail
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
@@ -81,5 +82,15 @@ s=$(stage_full log-error)
 STUB_LOG_LINE="ERROR: Can't open file from path 'res://native/bin/libgame_xr_layer.so'." must_fail log-error "$s" "export error"
 s=$(stage_full godot-fails)
 STUB_STATUS=1 must_fail godot-fails "$s" "exited 1"
+
+# The renderer switch: packed as Godot packs it (a count, then length-prefixed arguments).
+switch="--rendering-method mobile --rendering-driver vulkan"
+s=$(stage_full mobile) && printf '\004\000\000\000\022\000\000\000--rendering-method\006\000\000\000mobile\022\000\000\000--rendering-driver\006\000\000\000vulkan' > "$s/assets/_cl_"
+QUEST_ARGS="$switch" export_case mobile "$s"
+[ "$status" = 0 ] || fail "mobile: an APK with the switch failed: $out"
+s=$(stage_full no-switch)
+QUEST_ARGS="$switch" must_fail no-switch "$s" "assets/_cl_"
+s=$(stage_full other-switch) && printf 'x--rendering-method gl_compatibility' > "$s/assets/_cl_"
+QUEST_ARGS="--rendering-method mobile" must_fail other-switch "$s" "assets/_cl_"
 
 echo "check-quest-export: passed"

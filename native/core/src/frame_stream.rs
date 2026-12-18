@@ -19,6 +19,7 @@
 //! | `st` | The refreshes the predicted display time moved on since the row before: 1 on time, 2+ after a late frame, 0 stalled; absent without a display time on both |
 //! | `tk` | The game tick's length (0 when the tick was held) |
 //! | `fo` | Focus: 0 none known (desktop), 1 focused, 2 held (the XR session lacks focus: no tick ran) |
+//! | `ph` | Where the level was after the frame's tick ([`phase_code`]): 0 start, 1–9 playing wave 1–9, 10 won, 11 dead; absent without a world |
 //! | `gt` `pr` `dr` `rc` `rg` | The **previous** frame's stages ([`Stages`]); absent in the first row |
 //!
 //! The stages are the previous frame's, because a frame's own totals close after its row is built:
@@ -28,7 +29,8 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, TryLockError};
 
 use crate::json::write_str;
-use crate::soak::Schedule;
+use crate::soak::{DisplayOverride, Schedule};
+use crate::world::Phase;
 
 /// The stream format's version, in every setup line.
 pub const FORMAT_VERSION: u32 = 1;
@@ -56,6 +58,31 @@ impl Focus {
             Focus::Focused => 1,
             Focus::Held => 2,
         }
+    }
+}
+
+/// The row's `ph` for the level's `phase` while in wave `wave` (from 0): 0 start, 1 to 9 playing
+/// wave 1 to 9 (later waves count as 9), 10 won, 11 dead. One small integer, so the drops report
+/// can split late frames by where the level was.
+#[must_use]
+pub fn phase_code(phase: Phase, wave: u8) -> u8 {
+    match phase {
+        Phase::Start => 0,
+        Phase::Playing => wave.saturating_add(1).min(9),
+        Phase::Won => 10,
+        Phase::Dead => 11,
+    }
+}
+
+/// A `ph` code's name for the report ("start", "wave 2", "won", "dead"; "phase N" for others).
+#[must_use]
+pub fn phase_label(code: i64) -> String {
+    match code {
+        0 => "start".into(),
+        1..=9 => format!("wave {code}"),
+        10 => "won".into(),
+        11 => "dead".into(),
+        _ => format!("phase {code}"),
     }
 }
 
@@ -99,6 +126,8 @@ pub struct FrameRow {
     pub step: Option<u64>,
     pub tick_us: u32,
     pub focus: Focus,
+    /// The level's [`phase_code`] after the frame's tick, without a world `None`.
+    pub phase: Option<u8>,
     pub stages: Option<Stages>,
 }
 
@@ -184,6 +213,31 @@ pub struct SetupValues {
     /// Fixed foveation level (0 to 3) and whether it is dynamic.
     pub foveation: i32,
     pub foveation_dynamic: bool,
+    /// The viewport's variable rate shading mode: the Mobile renderer applies OpenXR's foveation
+    /// only in [`VrsMode::Xr`] (`display::foveates_through_vrs`), while the level above reads as
+    /// set either way.
+    pub vrs_mode: VrsMode,
+}
+
+/// A viewport's variable rate shading mode (Godot's `Viewport.VRSMode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VrsMode {
+    #[default]
+    Disabled,
+    Texture,
+    Xr,
+}
+
+impl VrsMode {
+    /// Its name in the setup line.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            VrsMode::Disabled => "disabled",
+            VrsMode::Texture => "texture",
+            VrsMode::Xr => "xr",
+        }
+    }
 }
 
 /// What the stream says about the build and the device, once per stream (the worker keeps it).
@@ -225,10 +279,11 @@ pub struct SoakSummary {
 pub enum Item {
     Row(FrameRow),
     Setup(SetupValues),
-    /// A soak started: its schedule and length (s).
+    /// A soak started: its schedule, length (s) and display switches.
     SoakStart {
         schedule: Schedule,
         seconds: u32,
+        display: DisplayOverride,
     },
     /// The soak ended; the app quits after it.
     SoakEnd(SoakSummary),
@@ -239,10 +294,28 @@ pub fn write_item(info: &StreamInfo, item: &Item, out: &mut String) {
     match item {
         Item::Row(row) => write_row(row, out),
         Item::Setup(values) => write_setup(info, values, out),
-        Item::SoakStart { schedule, seconds } => {
+        Item::SoakStart {
+            schedule,
+            seconds,
+            display,
+        } => {
             out.push_str(r#"{"kind":"soak","schedule":"#);
             write_str(out, schedule.name());
-            let _ = write!(out, r#","seconds":{seconds}}}"#);
+            let _ = write!(out, r#","seconds":{seconds}"#);
+            if let Some(msaa) = display.msaa {
+                let _ = write!(out, r#","msaa":{msaa}"#);
+            }
+            if let Some(scale) = display.render_scale() {
+                out.push_str(r#","render_scale":"#);
+                write_f32(out, scale);
+            }
+            if let Some(level) = display.foveation {
+                let _ = write!(out, r#","foveation":{level}"#);
+            }
+            if let Some(dynamic) = display.foveation_dynamic {
+                let _ = write!(out, r#","foveation_dynamic":{dynamic}"#);
+            }
+            out.push('}');
         }
         Item::SoakEnd(s) => {
             let _ = write!(
@@ -275,6 +348,9 @@ fn write_row(row: &FrameRow, out: &mut String) {
         let _ = write!(out, r#","st":{step}"#);
     }
     let _ = write!(out, r#","tk":{},"fo":{}"#, row.tick_us, row.focus.code());
+    if let Some(phase) = row.phase {
+        let _ = write!(out, r#","ph":{phase}"#);
+    }
     if let Some(stages) = row.stages {
         for (key, value) in STAGE_KEYS.iter().zip(stages.values()) {
             let _ = write!(out, r#","{key}":{value}"#);
@@ -305,8 +381,10 @@ fn write_setup(info: &StreamInfo, v: &SetupValues, out: &mut String) {
     write_f32(out, v.render_scale);
     let _ = write!(
         out,
-        r#","foveation":{},"foveation_dynamic":{},"stages":["#,
-        v.foveation, v.foveation_dynamic
+        r#","foveation":{},"foveation_dynamic":{},"vrs_mode":"{}","stages":["#,
+        v.foveation,
+        v.foveation_dynamic,
+        v.vrs_mode.name()
     );
     for (i, key) in STAGE_KEYS.iter().enumerate() {
         if i > 0 {
@@ -516,6 +594,7 @@ mod tests {
             step: Some(1),
             tick_us: 8_333,
             focus: Focus::Focused,
+            phase: Some(2),
             stages: Some(Stages {
                 tick: 11,
                 process: 22,
@@ -536,7 +615,23 @@ mod tests {
     fn a_row_is_one_compact_line() {
         assert_eq!(
             line(&Item::Row(row(3))),
-            "{\"f\":3,\"rd\":3000,\"pd\":24999,\"st\":1,\"tk\":8333,\"fo\":1,\"gt\":11,\"pr\":22,\"dr\":33,\"rc\":44,\"rg\":55}\n"
+            "{\"f\":3,\"rd\":3000,\"pd\":24999,\"st\":1,\"tk\":8333,\"fo\":1,\"ph\":2,\"gt\":11,\"pr\":22,\"dr\":33,\"rc\":44,\"rg\":55}\n"
+        );
+    }
+
+    #[test]
+    fn phase_codes_and_labels() {
+        assert_eq!(phase_code(Phase::Start, 0), 0);
+        assert_eq!(phase_code(Phase::Playing, 0), 1);
+        assert_eq!(phase_code(Phase::Playing, 2), 3);
+        assert_eq!(phase_code(Phase::Playing, 30), 9, "late waves share 9");
+        assert_eq!(phase_code(Phase::Playing, 255), 9);
+        assert_eq!(phase_code(Phase::Won, 2), 10);
+        assert_eq!(phase_code(Phase::Dead, 1), 11);
+        let labels: Vec<String> = [0, 1, 3, 10, 11, 12].map(phase_label).to_vec();
+        assert_eq!(
+            labels,
+            ["start", "wave 1", "wave 3", "won", "dead", "phase 12"]
         );
     }
 
@@ -576,12 +671,13 @@ mod tests {
             render_scale: 1.0,
             foveation: 2,
             foveation_dynamic: true,
+            vrs_mode: VrsMode::Xr,
         };
         let mut out = String::new();
         write_item(&info, &Item::Setup(values), &mut out);
         assert_eq!(
             out,
-            "{\"kind\":\"setup\",\"format\":1,\"build\":\"game_godot 0.1.0 debug\",\"engine\":\"4.7.2\",\"renderer\":\"gl_compatibility (opengl3)\",\"device\":\"Quest \\\"3\\\"\",\"launch\":1800000000,\"xr\":true,\"refresh_hz\":120,\"msaa\":2,\"render_scale\":1,\"foveation\":2,\"foveation_dynamic\":true,\"stages\":[\"gt\",\"pr\",\"dr\",\"rc\",\"rg\"]}\n"
+            "{\"kind\":\"setup\",\"format\":1,\"build\":\"game_godot 0.1.0 debug\",\"engine\":\"4.7.2\",\"renderer\":\"gl_compatibility (opengl3)\",\"device\":\"Quest \\\"3\\\"\",\"launch\":1800000000,\"xr\":true,\"refresh_hz\":120,\"msaa\":2,\"render_scale\":1,\"foveation\":2,\"foveation_dynamic\":true,\"vrs_mode\":\"xr\",\"stages\":[\"gt\",\"pr\",\"dr\",\"rc\",\"rg\"]}\n"
         );
         let parsed = Json::parse(out.trim_end()).unwrap();
         assert_eq!(
@@ -603,9 +699,36 @@ mod tests {
         assert_eq!(
             line(&Item::SoakStart {
                 schedule: Schedule::Demo,
-                seconds: 60
+                seconds: 60,
+                display: DisplayOverride::default(),
             }),
             "{\"kind\":\"soak\",\"schedule\":\"demo\",\"seconds\":60}\n"
+        );
+        let display = DisplayOverride {
+            msaa: Some(4),
+            render_scale_permille: Some(1_200),
+            foveation: Some(2),
+            foveation_dynamic: Some(false),
+        };
+        assert_eq!(
+            line(&Item::SoakStart {
+                schedule: Schedule::Stress,
+                seconds: 90,
+                display,
+            }),
+            "{\"kind\":\"soak\",\"schedule\":\"stress\",\"seconds\":90,\"msaa\":4,\"render_scale\":1.2,\"foveation\":2,\"foveation_dynamic\":false}\n"
+        );
+        let only = DisplayOverride {
+            foveation: Some(0),
+            ..DisplayOverride::default()
+        };
+        assert_eq!(
+            line(&Item::SoakStart {
+                schedule: Schedule::Bot,
+                seconds: 5,
+                display: only,
+            }),
+            "{\"kind\":\"soak\",\"schedule\":\"bot\",\"seconds\":5,\"foveation\":0}\n"
         );
         let end = line(&Item::SoakEnd(SoakSummary {
             frames: 7200,
@@ -632,6 +755,10 @@ mod tests {
             Item::SoakStart {
                 schedule: Schedule::Demo,
                 seconds: 1,
+                display: DisplayOverride {
+                    render_scale_permille: Some(1_000),
+                    ..DisplayOverride::default()
+                },
             },
             Item::SoakEnd(SoakSummary::default()),
         ];
