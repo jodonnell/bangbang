@@ -1,7 +1,7 @@
 extends TestSuite
 ## The player rig's input: scripted poses come out as the tick's snapshot one per tick and move the
 ## hands; the flat rig, driven by a test's controls (no real input), moves the head and hands as its
-## bindings say; the built-in sway moves.
+## bindings say; the built-in sway moves; controllers are read by the names Godot gives them.
 
 const DT := 8333.0 / 1e6
 const TOLERANCE := 1e-4
@@ -22,6 +22,7 @@ func run() -> void:
 	await _flat()
 	await _flat_bindings()
 	await _demo()
+	_controllers()
 	root.remove_child(_game)
 	_game.free()
 
@@ -281,3 +282,34 @@ func _hand_in_head(snapshot: Dictionary, side: String) -> Vector3:
 	var head: Transform3D = snapshot["head"]
 	var hand: Transform3D = snapshot[side]["transform"]
 	return head.affine_inverse() * hand.origin
+
+
+## Trackers as Godot's OpenXR module makes them: it renames the action map's `grip_pose` and
+## `aim_pose` to `grip` and `aim` on the tracker (openxr_interface.cpp, create_action), and keeps the
+## other actions' names.
+func _controllers() -> void:
+	var sides := {"left": &"left_hand", "right": &"right_hand"}
+	for side: String in sides:
+		var tracker := XRControllerTracker.new()
+		tracker.name = sides[side]
+		XRServer.add_tracker(tracker)
+		_check(not _rig.read_trackers()[side]["tracked"], "the %s controller is untracked without a pose" % side)
+		var grip := Transform3D(Basis(Vector3.RIGHT, 0.3), Vector3(0.2, 1.1, -0.4))
+		var aim := Transform3D(Basis(Vector3.RIGHT, -0.7), Vector3(0.2, 1.1, -0.5))
+		var sure := XRPose.XR_TRACKING_CONFIDENCE_HIGH
+		tracker.set_pose(&"grip", grip, Vector3.ZERO, Vector3.ZERO, sure)
+		tracker.set_pose(&"aim", aim, Vector3.ZERO, Vector3.ZERO, sure)
+		tracker.set_input(&"trigger", 0.75)
+		tracker.set_input(&"trigger_click", true)
+		tracker.set_input(&"grip", 0.5)
+		tracker.set_input(&"grip_click", true)
+		var hand: Dictionary = _rig.read_trackers()[side]
+		_check(hand["tracked"], "the %s controller is tracked" % side)
+		var at: Transform3D = hand["transform"]
+		_check(at.is_equal_approx(grip), "the %s hand is at the grip pose" % side)
+		var points: Basis = hand.get("aim", Basis.IDENTITY)
+		_check(points.is_equal_approx(aim.basis), "the %s hand points by the aim pose" % side)
+		_check_near(hand["trigger"], 0.75, TOLERANCE, "the %s controller's trigger" % side)
+		_check_near(hand["grip"], 0.5, TOLERANCE, "the %s controller's grip" % side)
+		_check(hand["trigger_pressed"] and hand["grip_pressed"], "the %s controller's buttons" % side)
+		XRServer.remove_tracker(tracker)

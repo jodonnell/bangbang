@@ -367,6 +367,13 @@ impl PlayerRig {
         self.snapshot.to_dictionary()
     }
 
+    /// A test seam: the input read once from `XRServer`'s trackers, as a headset's tick reads it, as
+    /// a dictionary (input.rs). Leaves the rig as it was. Allocates: for tests.
+    #[func]
+    fn read_trackers(&self) -> VarDictionary {
+        XrInput::new().read(&self.snapshot).to_dictionary()
+    }
+
     /// Puts the flat rig back at the start: standing at the origin, looking ahead, hands at rest.
     #[func]
     fn reset_flat(&mut self) {
@@ -682,10 +689,10 @@ struct XrInput {
     head_tracker: StringName,
     head_pose: StringName,
     hand_trackers: [StringName; 2],
-    /// The controller pose a hand is read by: Godot names a tracker's poses after the action
-    /// map's pose actions (`grip_pose`).
+    /// The controller pose a hand is read by: Godot's OpenXR module names the action
+    /// map's `grip_pose` action `grip` on the tracker, and `aim_pose` `aim`.
     grip_pose: StringName,
-    /// The pose the hand points by (`aim_pose`): its basis is the hand frame's (a gun's barrel).
+    /// The pose the hand points by (`aim`): its basis is the hand frame's (a gun's barrel).
     aim_pose: StringName,
     trigger: StringName,
     trigger_click: StringName,
@@ -705,8 +712,8 @@ impl XrInput {
                 StringName::from("left_hand"),
                 StringName::from("right_hand"),
             ],
-            grip_pose: StringName::from("grip_pose"),
-            aim_pose: StringName::from("aim_pose"),
+            grip_pose: StringName::from("grip"),
+            aim_pose: StringName::from("aim"),
             trigger: StringName::from("trigger"),
             trigger_click: StringName::from("trigger_click"),
             grip: StringName::from("grip"),
