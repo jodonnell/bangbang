@@ -6,8 +6,9 @@ members = ["core", "godot", "xr_layer"]
 resolver = "2"
 
 [workspace.lints.rust]
-# Unsafe code is allowed only where it must be: godot-rust's entry point (godot/src/lib.rs) and
-# the OpenXR layer, a C interface throughout (xr_layer/src/lib.rs, crate-wide).
+# Unsafe code is allowed only where it must be: godot-rust's entry point (godot/src/lib.rs), the
+# OpenXR layer, a C interface throughout (xr_layer/src/lib.rs, crate-wide), and core's test-only
+# counting allocator (core/src/alloc_count.rs).
 unsafe_code = "deny"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"
