@@ -28,9 +28,10 @@
 //!    against where its targets stood at the end of the last tick (a tick's walk, ~12 mm at full
 //!    speed, a fraction of a head).
 //!
-//! Per-tick cost, beyond M1a's bullets (512 slots, each swept against the walls and up to
-//! [`MAX_TARGETS`] targets): the props (at most [`MAX_PROPS`]) are scanned twice (grab search for a
-//! pressing hand, flight for the flying ones); a flying prop sweeps against the walls, two hands
+//! Per-tick cost, beyond M1a's bullets (512 slots, each swept against the walls near it, found
+//! through the level's grid (`broad`), and up to [`MAX_TARGETS`] targets, each first rejected by
+//! its bounds, computed once a step): the props (at most [`MAX_PROPS`]) are scanned twice (grab
+//! search for a pressing hand, flight for the flying ones); a flying prop sweeps against the walls, two hands
 //! and the live foes (two shapes per enemy); punches sweep two probes per hand against them. The
 //! enemies (at most [`MAX_ACTIVE_ENEMIES`] alive) each do a few timer compares and one position
 //! interpolation a tick, a re-plan (a direction, maybe a new leg) every `replan_us` of world time,
@@ -38,6 +39,7 @@
 
 use std::hash::{Hash, Hasher};
 
+use crate::broad::BoxGrid;
 use crate::bullet::{Bullet, BulletHit, BulletPool, Struck, Target, Team, MAX_BULLETS};
 use crate::clock::{Poses, TimeTunables, WorldClock};
 use crate::enemy::{
@@ -380,6 +382,8 @@ pub struct HandState {
 pub struct World {
     tunables: WorldTunables,
     level: LevelDesc,
+    /// The level's boxes in a grid, for the bullets (built once, from `level.boxes`).
+    walls: BoxGrid,
     clock: WorldClock,
     bullets: BulletPool,
     /// World µs of the turret's next shot.
@@ -466,6 +470,7 @@ impl World {
             target_count: 0,
             carried_action: false,
             tunables,
+            walls: BoxGrid::new(&level.boxes),
             level,
         };
         world.restart();
@@ -568,9 +573,9 @@ impl World {
         // Phase 3: world time.
         self.rebuild_targets();
         let mut hits = Hits::default();
-        let (boxes, targets) = (&self.level.boxes, &self.targets[..self.target_count]);
+        let (walls, targets) = (&self.walls, &self.targets[..self.target_count]);
         let ids = &self.target_ids;
-        self.bullets.step(dt, boxes, targets, |hit| {
+        self.bullets.step_grid(dt, walls, targets, |hit| {
             events.push(bullet_event(hit, ids, &mut hits));
         });
         self.apply_hits(&hits, events);
@@ -880,11 +885,11 @@ impl World {
         events: &mut Vec<Event>,
     ) {
         let mut hits = Hits::default();
-        let (boxes, targets) = (&self.level.boxes, &self.targets[..self.target_count]);
+        let (walls, targets) = (&self.walls, &self.targets[..self.target_count]);
         for v in velocities {
             match self.bullets.spawn(from, *v, team) {
                 Ok(slot) => {
-                    if let Some(hit) = self.bullets.advance(slot, late_us, boxes, targets) {
+                    if let Some(hit) = self.bullets.advance_grid(slot, late_us, walls, targets) {
                         events.push(bullet_event(hit, &self.target_ids, &mut hits));
                     }
                 }
@@ -1288,8 +1293,7 @@ impl World {
                     // Fly it from the moment it was fired, not from the end of the tick.
                     let late = now - fired_at;
                     let targets = &self.targets[..self.target_count];
-                    if let Some(hit) = self.bullets.advance(slot, late, &self.level.boxes, targets)
-                    {
+                    if let Some(hit) = self.bullets.advance_grid(slot, late, &self.walls, targets) {
                         events.push(bullet_event(hit, &self.target_ids, &mut hits));
                     }
                 }

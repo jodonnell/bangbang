@@ -3,6 +3,7 @@
 //!
 //! - `fixed`: integer vectors and the units (mm, mm/s, µs).
 //! - `shape`: boxes, spheres and capsules, and swept collision against them.
+//! - `broad`: a grid over the level's boxes, so a bullet is swept only against the boxes near it.
 //! - `clock`: the time model (time scale from the player's motion, bursts) and world time.
 //! - `level`: a level's static description: boxes, props, the start object, doorways, enemies.
 //! - `bullet`: bullets and their fixed-capacity pool.
@@ -17,6 +18,7 @@
 #[cfg(test)]
 mod alloc_count;
 pub mod bot;
+pub mod broad;
 pub mod bullet;
 pub mod clock;
 pub mod enemy;
@@ -25,5 +27,7 @@ pub mod game;
 pub mod level;
 pub mod prop;
 pub mod shape;
+#[cfg(test)]
+mod test_rng;
 pub mod weapon;
 pub mod world;

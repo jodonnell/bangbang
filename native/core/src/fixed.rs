@@ -31,6 +31,27 @@ pub const DIR_ONE: i32 = 1 << 14;
 /// Divides and rounds to the nearest integer, halves away from zero. `d` must not be zero.
 #[must_use]
 pub fn div_round(n: i128, d: i128) -> i128 {
+    // The same sums in 64 bits when they provably fit (both within ±2^62, so negating either and
+    // adding half of `d` can't overflow): a 128-bit division is a slow library call, and this is
+    // on every bullet's path every tick. Identical results (see `div_round_wide`).
+    const FAST: i128 = 1 << 62;
+    if (-FAST..=FAST).contains(&n) && (-FAST..=FAST).contains(&d) {
+        #[allow(clippy::cast_possible_truncation)] // Both checked to be within ±2^62.
+        let (n, d) = (n as i64, d as i64);
+        let (n, d) = if d < 0 { (-n, -d) } else { (n, d) };
+        let q = if n >= 0 {
+            (n + d / 2) / d
+        } else {
+            -((-n + d / 2) / d)
+        };
+        return q.into();
+    }
+    div_round_wide(n, d)
+}
+
+/// [`div_round`] in 128 bits throughout: the general case, and the reference the fast path is
+/// tested against.
+pub(crate) fn div_round_wide(n: i128, d: i128) -> i128 {
     let (n, d) = if d < 0 { (-n, -d) } else { (n, d) };
     if n >= 0 {
         (n + d / 2) / d
@@ -321,6 +342,48 @@ mod tests {
         assert_eq!(div_round(5, -2), -3);
         assert_eq!(mul_div_round(i64::MAX, 2, 2), i64::MAX);
         assert_eq!(mul_div_round(i64::MAX, 4, 1), i64::MAX, "saturates");
+    }
+
+    #[test]
+    fn the_64_bit_division_is_exactly_the_128_bit_one() {
+        // Differential: the fast path against the general one, at the edges of its range and
+        // either side of them, and on seeded random values of every size.
+        let edge: i128 = 1 << 62;
+        let mut values: Vec<i128> = vec![0, 1, 2, 3, 7, 1_000_000, edge - 1, edge, edge + 1];
+        values.extend([i128::from(i64::MAX), i128::from(i64::MAX) + 1, 1 << 100]);
+        let neg: Vec<i128> = values.iter().map(|v| -v).collect();
+        values.extend(neg);
+        let mut rng = crate::test_rng::Lcg(0x0d17_1de5);
+        for _ in 0..20_000 {
+            let bits = rng.next() % 70;
+            let mag =
+                (i128::from(rng.next()) << 31 | i128::from(rng.next())) >> (62 - bits.min(62));
+            values.push(if rng.coin() { mag } else { -mag });
+        }
+        for (i, &n) in values.iter().enumerate() {
+            for &d in values[i % 37..]
+                .iter()
+                .step_by(37)
+                .chain(&[1, -1, 2, -2, 3, 1_000_000])
+            {
+                if d != 0 {
+                    assert_eq!(div_round(n, d), div_round_wide(n, d), "{n} / {d}");
+                }
+            }
+        }
+        // The vector routines on the bullet path agree with their 128-bit definitions.
+        for _ in 0..20_000 {
+            let c = rng.range(-MAX_COORD, MAX_COORD);
+            let num = i64::from(rng.range(-30_000_000, 30_000_000));
+            let den = i64::from(rng.range(1, 2_000_000));
+            let v = Vec3::new(c, c / 3, -c / 7);
+            let wide =
+                |c: i32| saturate_i32(div_round_wide(i128::from(c) * i128::from(num), den.into()));
+            assert_eq!(
+                v.scale(num, den),
+                Vec3::new(wide(v.x), wide(v.y), wide(v.z))
+            );
+        }
     }
 
     #[test]
