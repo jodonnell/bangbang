@@ -9,7 +9,7 @@ use godot::classes::{Image, Texture2DArray};
 use godot::prelude::*;
 
 /// The textures' side (px).
-const SIZE: usize = 1024;
+pub(crate) const SIZE: usize = 1024;
 /// Planks across the plank layer.
 const PLANKS: usize = 8;
 /// The steepest slope a texel holds (the shader multiplies by it).
@@ -53,41 +53,54 @@ impl Surface {
 
     /// The layer's pixels, RGBA.
     fn pixels(self) -> Vec<u8> {
-        let texels: Vec<Texel> = (0..SIZE * SIZE)
-            .map(|i| self.texel(i % SIZE, i / SIZE))
-            .collect();
-        let height = |x: usize, y: usize| texels[(y % SIZE) * SIZE + x % SIZE].height;
-        let (along, across) = self.span();
-        #[allow(clippy::cast_precision_loss)] // A texture's side.
-        let per_metre = |span: f32| SIZE as f32 / span / 2.0;
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0 to 255.
-        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        let slope = |rise: f32, per_metre: f32| byte(rise * per_metre / STEEPEST * 0.5 + 0.5);
-        let mut data = Vec::with_capacity(SIZE * SIZE * 4);
-        for y in 0..SIZE {
-            for x in 0..SIZE {
-                let t = &texels[y * SIZE + x];
-                data.extend([
-                    slope(height(x + 1, y) - height(x + SIZE - 1, y), per_metre(along)),
-                    slope(
-                        height(x, y + 1) - height(x, y + SIZE - 1),
-                        per_metre(across),
-                    ),
-                    byte(t.shade),
-                    byte(t.gloss),
-                ]);
-            }
-        }
-        data
+        pixels(SIZE, self.span(), STEEPEST, |x, y| self.texel(x, y))
     }
+}
+
+/// The RGBA pixels of a repeating texture `size` px a side that spans `span` metres: the slope of
+/// `texel`'s heights (as a part of `steepest`), its shade and its gloss.
+pub(crate) fn pixels(
+    size: usize,
+    span: (f32, f32),
+    steepest: f32,
+    texel: impl Fn(usize, usize) -> Texel,
+) -> Vec<u8> {
+    let texels: Vec<Texel> = (0..size * size)
+        .map(|i| texel(i % size, i / size))
+        .collect();
+    let height = |x: usize, y: usize| texels[(y % size) * size + x % size].height;
+    #[allow(clippy::cast_precision_loss)] // A texture's side.
+    let per_metre = |span: f32| size as f32 / span / 2.0;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0 to 255.
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let slope = |rise: f32, per_metre: f32| byte(rise * per_metre / steepest * 0.5 + 0.5);
+    let mut data = Vec::with_capacity(size * size * 4);
+    for y in 0..size {
+        for x in 0..size {
+            let t = &texels[y * size + x];
+            data.extend([
+                slope(
+                    height(x + 1, y) - height(x + size - 1, y),
+                    per_metre(span.0),
+                ),
+                slope(
+                    height(x, y + 1) - height(x, y + size - 1),
+                    per_metre(span.1),
+                ),
+                byte(t.shade),
+                byte(t.gloss),
+            ]);
+        }
+    }
+    data
 }
 
 /// A point of a surface: its height (m), brightness and gloss (0 to 1).
 #[derive(Clone, Copy, Debug)]
-struct Texel {
-    height: f32,
-    shade: f32,
-    gloss: f32,
+pub(crate) struct Texel {
+    pub(crate) height: f32,
+    pub(crate) shade: f32,
+    pub(crate) gloss: f32,
 }
 
 /// A repeatable pseudo-random value, 0 to 1, for a lattice point.
@@ -104,7 +117,7 @@ pub(crate) fn noise(x: usize, y: usize, seed: u32) -> f32 {
 }
 
 /// Noise over the texture (repeating), `cell` pixels between its values along and across.
-fn smooth_noise(x: usize, y: usize, cell: (usize, usize), seed: u32) -> f32 {
+pub(crate) fn smooth_noise(x: usize, y: usize, cell: (usize, usize), seed: u32) -> f32 {
     let along = |v: usize, cell: usize| {
         #[allow(clippy::cast_precision_loss)] // A texture's pixels.
         let t = (v % cell) as f32 / cell as f32;
@@ -121,13 +134,13 @@ fn smooth_noise(x: usize, y: usize, cell: (usize, usize), seed: u32) -> f32 {
 }
 
 /// 0 below `from`, 1 above `to`, smooth between.
-fn step(from: f32, to: f32, v: f32) -> f32 {
+pub(crate) fn step(from: f32, to: f32, v: f32) -> f32 {
     let t = ((v - from) / (to - from)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
 /// The grain of a board running along x: (-0.5 to 0.5) broad figure and fine pores.
-fn grain(x: usize, y: usize, seed: u32) -> (f32, f32) {
+pub(crate) fn grain(x: usize, y: usize, seed: u32) -> (f32, f32) {
     let broad = smooth_noise(x, y, (256, 8), 11 + seed) * 0.6
         + smooth_noise(x, y, (256, 32), 51 + seed) * 0.4
         - 0.5;
@@ -228,7 +241,12 @@ pub(crate) fn texture() -> Option<Gd<Texture2DArray>> {
         let jobs = Surface::ALL.map(|surface| s.spawn(move || surface.pixels()));
         jobs.into_iter().filter_map(|job| job.join().ok()).collect()
     });
-    let side = i32::try_from(SIZE).ok()?;
+    array(SIZE, layers)
+}
+
+/// A texture array of `layers` (RGBA, `size` px a side), with mipmaps. Load time only.
+pub(crate) fn array(size: usize, layers: Vec<Vec<u8>>) -> Option<Gd<Texture2DArray>> {
+    let side = i32::try_from(size).ok()?;
     let mut images: Array<Gd<Image>> = Array::new();
     for pixels in layers {
         let bytes = PackedByteArray::from(pixels);

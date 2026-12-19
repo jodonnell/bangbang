@@ -66,6 +66,7 @@ use godot::prelude::*;
 use crate::audio::{Audio, Sound, TICK_WORLD_US};
 use crate::bullet_field::BulletField;
 use crate::burst::{fx_seconds, Bursts, BURSTS, FX_TIME};
+use crate::casings::Casings;
 use crate::convert::{frame_basis, metres, snapshot_input, unit};
 use crate::effects::{Flashes, Gauge};
 use crate::enemy_views::{ArmRig, EnemyViews};
@@ -196,6 +197,7 @@ struct Views {
     arms: ArmRig,
     flashes: Flashes,
     bursts: Bursts,
+    casings: Casings,
     flow: FlowViews,
     audio: Audio,
     /// The material the props and the gauge's backing share.
@@ -299,6 +301,8 @@ pub(crate) struct GameWorld {
     steps: u64,
     /// Effects time (µs; see the module docs), and the seconds last sent to the shaders.
     fx_us: i64,
+    /// How far each hand's trigger is pulled, for the gun in it (0 to 1).
+    triggers: [f32; 2],
     fx_sent: Option<f32>,
     fx_name: StringName,
     counts: [u64; EVENT_NAMES.len() + 1],
@@ -327,6 +331,7 @@ impl INode3D for GameWorld {
             real_us: 0,
             steps: 0,
             fx_us: 0,
+            triggers: [0.0; 2],
             fx_sent: None,
             fx_name: StringName::from(FX_TIME),
             counts: [0; EVENT_NAMES.len() + 1],
@@ -550,6 +555,19 @@ impl GameWorld {
         }
     }
 
+    /// Gun `i`'s parts as drawn: {slide (0 closed to 1 back), trigger (0 to 1), fired (rounds)};
+    /// empty for a prop without any. Allocates: for tests.
+    #[func]
+    fn prop_action(&self, i: i64) -> VarDictionary {
+        let action = usize::try_from(i)
+            .ok()
+            .and_then(|i| self.views.as_ref()?.props.action(i));
+        match action {
+            Some(a) => vdict! { "slide" => a.slide, "trigger" => a.trigger, "fired" => a.fired },
+            None => VarDictionary::new(),
+        }
+    }
+
     /// How many enemies the level has.
     #[func]
     fn enemy_count(&self) -> i64 {
@@ -749,6 +767,17 @@ impl GameWorld {
         }
     }
 
+    /// The spent cases lying or flying: [{at (m), flying}]. Allocates: for tests.
+    #[func]
+    fn casings(&self) -> Array<VarDictionary> {
+        self.views.as_ref().map_or_else(Array::new, |v| {
+            let cases = v.casings.list().into_iter();
+            cases
+                .map(|(at, flying)| vdict! { "at" => at, "flying" => flying })
+                .collect()
+        })
+    }
+
     /// The haptic pulses sent (the last 64): [{hand ("left"/"right"), kind, at_usec}], and the
     /// total in `haptic_total()`. Allocates: for tests.
     #[func]
@@ -924,6 +953,7 @@ impl GameWorld {
         let mut enemy_root = group("Enemies");
         let mut flash_root = group("Flashes");
         let mut burst_root = group("Bursts");
+        let mut casing_root = group("Casings");
         let mut flow_root = group("Flow");
         let mut sound_root = group("Sounds");
         let feel = self.feel;
@@ -931,6 +961,9 @@ impl GameWorld {
         let enemies = EnemyViews::new(world, &mut enemy_root, &turning, &glow, &feel);
         let flashes = Flashes::new(&mut flash_root, &glow);
         let bursts = Bursts::new(world, &mut burst_root, &feel);
+        let boxes = level.boxes.iter();
+        let boxes = boxes.map(|b| (metres(b.min), metres(b.max))).collect();
+        let casings = Casings::new(boxes, Aabb::new(lo, hi - lo), &mut casing_root, &lit);
         #[allow(clippy::cast_precision_loss)] // Millimetres.
         let radius = world.tunables().flow.start_radius_mm as f32 / 1_000.0;
         let home = level.start.map_or(Vector3::ZERO, metres);
@@ -952,6 +985,7 @@ impl GameWorld {
             enemies,
             flashes,
             bursts,
+            casings,
             flow,
             audio,
             lit,
@@ -1014,6 +1048,12 @@ impl GameWorld {
                 ..bot.input(world)
             },
             (None, None) => snapshot_input(snapshot, tick_us),
+        };
+        // How far the triggers look pulled: the player's as they are, a scripted one's all the way.
+        self.triggers = if self.stress.is_some() || self.bot.is_some() {
+            input.hands.map(|h| if h.trigger { 1.0 } else { 0.0 })
+        } else {
+            snapshot.hands.map(|h| h.trigger)
         };
         let (before, was_frozen) = (
             world.now_us(),
@@ -1108,6 +1148,9 @@ impl GameWorld {
                             game_core::weapon::GunKind::Smg => Sound::GunSmg,
                         };
                         views.audio.play(sound, metres(at));
+                        if let Some(drawn) = views.props.transform(world, prop, &views.arms) {
+                            views.casings.throw(gun, stats, &drawn);
+                        }
                     }
                 }
                 Event::GunClicked { hand, .. } => {
@@ -1141,6 +1184,12 @@ impl GameWorld {
                             _ => Sound::EnemyPistol,
                         };
                         views.audio.play(sound, metres(muzzle));
+                        let gun = world.props().get(prop).and_then(|p| p.kind.gun());
+                        let drawn = views.props.transform(world, prop, &views.arms);
+                        if let (Some(gun), Some(drawn)) = (gun, drawn) {
+                            let stats = world.tunables().guns.stats(gun);
+                            views.casings.throw(gun, stats, &drawn);
+                        }
                     }
                 }
                 Event::EnemyAiming { enemy, .. } | Event::EnemyWindup { enemy, .. } => {
@@ -1169,6 +1218,7 @@ impl GameWorld {
                 Event::Restarted => {
                     views.flashes.clear();
                     views.bursts.clear();
+                    views.casings.clear();
                     views.flow.clear_flash();
                     views.audio.stop_all();
                     views.audio.begin_tick();
@@ -1185,6 +1235,7 @@ impl GameWorld {
         if let Some(views) = self.views.as_mut() {
             views.flashes.clear();
             views.bursts.clear();
+            views.casings.clear();
             views.flow.clear_flash();
             views.audio.stop_all();
         }
@@ -1207,9 +1258,10 @@ impl GameWorld {
                 views.audio.whizz(at, self.real_us);
             }
         }
-        views.props.sync(world, &views.arms);
+        views.props.sync(world, &views.arms, self.triggers);
         views.enemies.sync(world);
         views.bursts.tick(self.fx_us);
+        views.casings.tick(self.fx_us);
         let phase = world.phase();
         if self.shown_phase != Some(phase) {
             self.shown_phase = Some(phase);
@@ -1304,6 +1356,7 @@ impl GameWorld {
         views.enemies.warm(at);
         views.flashes.warm(at);
         views.bursts.warm(at, fx);
+        views.casings.warm(at);
         views.flow.warm(at, home);
         views.audio.warm(on);
         views.bullets.warm(at.map(|t| t.origin));

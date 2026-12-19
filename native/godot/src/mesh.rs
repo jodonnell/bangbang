@@ -320,6 +320,185 @@ impl MeshBuilder {
         }
     }
 
+    /// A quad whose front is the side its normals point to, whichever way its corners run.
+    fn facing_quad(&mut self, q: [(Vector3, Vector3); 4], color: Color) {
+        let (a, b, c) = (q[0].0, q[1].0, q[2].0);
+        let front = (c - a).cross(b - a) + (q[3].0 - a).cross(c - a);
+        let out = q.iter().fold(Vector3::ZERO, |sum, (_, n)| sum + *n);
+        let q = if front.dot(out) < 0.0 {
+            [q[0], q[3], q[2], q[1]]
+        } else {
+            q
+        };
+        self.smooth_quad(q, color);
+    }
+
+    /// `outline` (anticlockwise seen from local +z, hollows allowed) drawn out along local z from
+    /// `ends.0` back to `ends.1` (less), its edges at each end cut back by `bevels`. Corners of the
+    /// outline blunter than about 35 degrees are smooth, and a bevel's normals run from the side's
+    /// to the end's, so it shines as a rounded edge.
+    pub(crate) fn extrude(
+        &mut self,
+        outline: &[Vector2],
+        ends: (f32, f32),
+        bevels: (f32, f32),
+        t: Transform3D,
+        color: Color,
+    ) {
+        let n = outline.len();
+        let edge = |i: usize| outline[(i + 1) % n] - outline[i % n];
+        let out = |i: usize| {
+            let e = edge(i);
+            Vector2::new(e.y, -e.x).normalized_or_zero()
+        };
+        // The normal of edge `i` at its corner `j`: shared with the edge it meets there, the longer
+        // one's for the most part, where the corner is blunt.
+        let normal = |i: usize, j: usize| {
+            let other = if i % n == j % n { i + n - 1 } else { i + 1 };
+            let (a, b) = (out(i), out(other));
+            if a.dot(b) < 0.82 {
+                return a;
+            }
+            let weight = |i: usize| edge(i).length_squared();
+            (a * weight(i) + b * weight(other)).normalized_or_zero()
+        };
+        // Corner `i` moved in by `bevel` from both its edges.
+        let inset = |i: usize, bevel: f32| {
+            let (a, b) = (out(i + n - 1), out(i));
+            outline[i % n] - (a + b) * (bevel / (1.0 + a.dot(b)).max(0.3))
+        };
+        let place = |p: Vector2, z: f32| t * Vector3::new(p.x, p.y, z);
+        let turn = |v: Vector3| (t.basis * v).normalized_or_zero();
+        let caps = [
+            (ends.0, ends.0 - bevels.0, bevels.0, 1.0),
+            (ends.1, ends.1 + bevels.1, bevels.1, -1.0),
+        ];
+        for i in 0..n {
+            let (a, b) = (outline[i], outline[(i + 1) % n]);
+            let (na, nb) = (normal(i, i), normal(i, i + 1));
+            let (na, nb) = (
+                turn(Vector3::new(na.x, na.y, 0.0)),
+                turn(Vector3::new(nb.x, nb.y, 0.0)),
+            );
+            let (z0, z1) = (caps[0].1, caps[1].1);
+            self.facing_quad(
+                [
+                    (place(a, z0), na),
+                    (place(b, z0), nb),
+                    (place(b, z1), nb),
+                    (place(a, z1), na),
+                ],
+                color,
+            );
+            for (end, side, bevel, way) in caps {
+                if bevel > 0.0 {
+                    let cap = turn(Vector3::new(0.0, 0.0, way));
+                    self.facing_quad(
+                        [
+                            (place(a, side), na),
+                            (place(b, side), nb),
+                            (place(inset(i + 1, bevel), end), cap),
+                            (place(inset(i, bevel), end), cap),
+                        ],
+                        color,
+                    );
+                }
+            }
+        }
+        for (end, _, bevel, way) in caps {
+            let face: Vec<Vector2> = (0..n).map(|i| inset(i, bevel)).collect();
+            let cap = turn(Vector3::new(0.0, 0.0, way));
+            for [a, b, c] in triangulate(&face) {
+                let (b, c) = if way > 0.0 { (c, b) } else { (b, c) };
+                for p in [a, b, c] {
+                    self.vertex(place(p, end), cap, color);
+                }
+            }
+        }
+    }
+
+    /// A shape turned about local z: `profile`'s (z, radius) points joined in order, facing out
+    /// where they run towards -z, in where they run back (a bore). Blunt corners are smooth.
+    pub(crate) fn lathe(
+        &mut self,
+        profile: &[(f32, f32)],
+        sides: u32,
+        t: Transform3D,
+        color: Color,
+    ) {
+        let out = |i: usize| {
+            let (a, b) = (profile[i], profile[i + 1]);
+            Vector2::new(b.1 - a.1, a.0 - b.0).normalized_or_zero()
+        };
+        let last = profile.len().saturating_sub(1);
+        let blend = |i: usize, other: Option<usize>| {
+            let n = out(i);
+            match other.map(out) {
+                Some(m) if n.dot(m) > 0.82 => (n + m).normalized_or_zero(),
+                _ => n,
+            }
+        };
+        for i in 0..last {
+            let normals = [
+                blend(i, i.checked_sub(1)),
+                blend(i, (i + 1 < last).then_some(i + 1)),
+            ];
+            let at = |side: u32, end: usize| {
+                let a = std::f32::consts::TAU * frac(side % sides, sides);
+                let (way, (z, r), n) = (
+                    Vector3::new(a.cos(), a.sin(), 0.0),
+                    profile[i + end],
+                    normals[end],
+                );
+                (
+                    t * (way * r + Vector3::new(0.0, 0.0, z)),
+                    (t.basis * (way * n.y + Vector3::new(0.0, 0.0, n.x))).normalized_or_zero(),
+                )
+            };
+            for s in 0..sides {
+                self.facing_quad([at(s, 0), at(s + 1, 0), at(s + 1, 1), at(s, 1)], color);
+            }
+        }
+    }
+
+    /// How many vertices there are so far, for [`MeshBuilder::map_box`].
+    pub(crate) fn len(&self) -> usize {
+        self.vertices.len()
+    }
+
+    /// Lays a texture over the triangles added since `from`, seen square on from the side of
+    /// `frame` each faces most: its x along the frame's -z (along x, on the ends), its middle at
+    /// the frame's origin, `span` metres of it. `CUSTOM0` gets the way its x runs, and `layer`.
+    pub(crate) fn map_box(
+        &mut self,
+        from: usize,
+        frame: Transform3D,
+        span: (f32, f32),
+        layer: f32,
+    ) {
+        let inverse = frame.affine_inverse();
+        for i in (from..self.vertices.len().saturating_sub(2)).step_by(3) {
+            let p = [0, 1, 2].map(|k| inverse * self.vertices[i + k]);
+            let n = (p[2] - p[0]).cross(p[1] - p[0]);
+            let m = n.abs();
+            // The face it lies nearest to, and the way the texture's y runs on it.
+            let (face, across) = if m.y > m.x && m.y > m.z {
+                (Vector3::new(0.0, n.y.signum(), 0.0), Vector3::LEFT)
+            } else if m.x >= m.z {
+                (Vector3::new(n.x.signum(), 0.0, 0.0), Vector3::UP)
+            } else {
+                (Vector3::new(0.0, 0.0, n.z.signum()), Vector3::UP)
+            };
+            let along = across.cross(face);
+            let way = (frame.basis * along).normalized_or_zero();
+            for (k, p) in p.iter().enumerate() {
+                self.uvs[i + k] =
+                    Vector2::new(p.dot(along) / span.0 + 0.5, p.dot(across) / span.1 + 0.5);
+                self.customs[i + k][..4].copy_from_slice(&[way.x, way.y, way.z, layer]);
+            }
+        }
+    }
+
     /// Adds everything in `other`, moved by `t`.
     pub(crate) fn append(&mut self, other: &Self, t: Transform3D) {
         // Normals by the inverse transpose, so a squashed copy's stay upright on its surface.
@@ -515,6 +694,66 @@ impl MeshBuilder {
     }
 }
 
+/// `points` (x, y, how far back its corner is cut) as an outline with its corners rounded.
+pub(crate) fn rounded(points: &[(f32, f32, f32)]) -> Vec<Vector2> {
+    const STEPS: u8 = 3;
+    let n = points.len();
+    let at = |i: usize| Vector2::new(points[i % n].0, points[i % n].1);
+    let mut outline = Vec::with_capacity(n * 4);
+    for (i, &(.., cut)) in points.iter().enumerate() {
+        let corner = at(i);
+        if cut <= 0.0 {
+            outline.push(corner);
+            continue;
+        }
+        let toward = |other: Vector2| corner + (other - corner).normalized_or_zero() * cut;
+        let (a, b) = (toward(at(i + n - 1)), toward(at(i + 1)));
+        for k in 0..=STEPS {
+            let t = f32::from(k) / f32::from(STEPS);
+            outline.push(a.lerp(corner, t).lerp(corner.lerp(b, t), t));
+        }
+    }
+    outline
+}
+
+/// Twice the area of `a b c`, positive anticlockwise.
+fn doubled_area(a: Vector2, b: Vector2, c: Vector2) -> f32 {
+    (b - a).cross(c - a)
+}
+
+/// The triangles (anticlockwise) that fill `outline` (anticlockwise, not crossing itself), cutting
+/// one ear after another.
+fn triangulate(outline: &[Vector2]) -> Vec<[Vector2; 3]> {
+    let mut left = outline.to_vec();
+    let mut triangles = Vec::with_capacity(left.len());
+    while left.len() > 3 {
+        let n = left.len();
+        let corner = |i: usize| [left[(i + n - 1) % n], left[i], left[(i + 1) % n]];
+        let ear = (0..n).find(|&i| {
+            let [a, b, c] = corner(i);
+            doubled_area(a, b, c) > 0.0
+                && left.iter().all(|&p| {
+                    p == a
+                        || p == b
+                        || p == c
+                        || doubled_area(a, b, p) < 0.0
+                        || doubled_area(b, c, p) < 0.0
+                        || doubled_area(c, a, p) < 0.0
+                })
+        });
+        // No ear: corners in a line, which leave nothing to fill.
+        let i = ear.unwrap_or(0);
+        if ear.is_some() {
+            triangles.push(corner(i));
+        }
+        left.remove(i);
+    }
+    if let [a, b, c] = left[..] {
+        triangles.push([a, b, c]);
+    }
+    triangles
+}
+
 /// `kind`'s place in a surface's arrays.
 fn slot(kind: ArrayType) -> usize {
     usize::try_from(kind.ord()).unwrap_or(0)
@@ -525,4 +764,76 @@ fn frac(i: u32, n: u32) -> f32 {
     #[allow(clippy::cast_precision_loss)] // Small counts.
     let f = i as f32 / n.max(1) as f32;
     f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn area(triangles: &[[Vector2; 3]]) -> f32 {
+        triangles
+            .iter()
+            .map(|[a, b, c]| doubled_area(*a, *b, *c) / 2.0)
+            .sum()
+    }
+
+    #[test]
+    fn a_hollow_outline_is_filled_without_its_hollow() {
+        // A C: 3 by 3 with a 2 by 1 bite out of its right side.
+        let c = [
+            (0.0, 0.0),
+            (3.0, 0.0),
+            (3.0, 1.0),
+            (1.0, 1.0),
+            (1.0, 2.0),
+            (3.0, 2.0),
+            (3.0, 3.0),
+            (0.0, 3.0),
+        ]
+        .map(|(x, y)| Vector2::new(x, y));
+        let triangles = triangulate(&c);
+        assert_eq!(triangles.len(), 6);
+        assert!((area(&triangles) - 7.0).abs() < 1e-4);
+        let bite = Vector2::new(2.0, 1.5);
+        assert!(triangles.iter().all(|[a, b, c]| {
+            doubled_area(*a, *b, bite) < 0.0
+                || doubled_area(*b, *c, bite) < 0.0
+                || doubled_area(*c, *a, bite) < 0.0
+        }));
+    }
+
+    #[test]
+    fn every_face_of_an_extrusion_looks_out() {
+        let square =
+            [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| Vector2::new(x, y));
+        let mut b = MeshBuilder::new();
+        b.extrude(
+            &square,
+            (1.0, -1.0),
+            (0.2, 0.0),
+            Transform3D::IDENTITY,
+            Color::WHITE,
+        );
+        // 4 sides, 4 bevels, 2 ends, two triangles each.
+        assert_eq!(b.vertices.len(), 60);
+        for t in b.vertices.chunks(3) {
+            let front = (t[2] - t[0]).cross(t[1] - t[0]);
+            assert!(front.dot(t[0] + t[1] + t[2]) > 0.0, "{t:?}");
+        }
+    }
+
+    #[test]
+    fn a_texture_runs_along_the_gun_on_its_sides() {
+        let mut b = MeshBuilder::new();
+        b.block(Vector3::ZERO, Vector3::ONE, Basis::IDENTITY, Color::WHITE);
+        b.map_box(0, Transform3D::IDENTITY, (1.0, 1.0), 2.0);
+        for (i, n) in b.normals.iter().enumerate() {
+            let way = Vector3::new(b.customs[i][0], b.customs[i][1], b.customs[i][2]);
+            assert!(way.dot(*n).abs() < 1e-6 && (way.length() - 1.0).abs() < 1e-6);
+            if n.x.abs() > 0.5 {
+                assert!(way.z.abs() > 0.99, "along the gun on its sides");
+            }
+        }
+        assert!(b.uvs.iter().all(|uv| (0.0..=1.0).contains(&uv.x)));
+    }
 }

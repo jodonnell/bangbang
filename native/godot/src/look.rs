@@ -14,6 +14,7 @@
 //! - **Player bullets: cyan**, unshaded (the bullet shader, `bullet_field.rs`), so your own shots
 //!   never read as threats.
 //! - **Guns: pale steel**, the one cold light grey, so they read against wood, brass and dark.
+//!   The pistol (`pistol.rs`) adds a blued frame, brass, walnut and cyan dots on its sights.
 //!   Plain props in light naturals (green bottle, cream mug, pewter ashtray, pale wooden bat).
 //! - **The start object: a mint winding key**, half its own light. Muzzle flashes pale yellow-white.
 //! - **Bursts** are brass cogs, steel springs, teal panels and the clock face.
@@ -95,6 +96,17 @@ pub(crate) const BAT: Color = glossy(0.70, 0.46, 0.22, 0.3);
 pub(crate) const BAT_GRIP: Color = Color::from_rgb(0.10, 0.06, 0.05);
 pub(crate) const GUN_GRIP: Color = glossy(0.22, 0.10, 0.045, 0.3);
 pub(crate) const GUN_DARK: Color = glossy(0.10, 0.11, 0.14, 0.5);
+/// The pistol's frame, its handle, the inside of its barrel, its wheels' bearings, and the lit dots on
+/// its sights (the cyan of the player's own bullets).
+pub(crate) const GUN_BLUE: Color = glossy(0.30, 0.38, 0.56, 0.8);
+pub(crate) const WALNUT: Color = glossy(0.46, 0.21, 0.09, 0.45);
+pub(crate) const BORE: Color = Color::from_rgb(0.012, 0.012, 0.018);
+pub(crate) const RUBY: Color = glossy(0.85, 0.04, 0.12, 0.8);
+/// A bullet in its case.
+pub(crate) const COPPER: Color = glossy(0.72, 0.30, 0.14, 0.7);
+/// A shotgun shell's hull.
+pub(crate) const SHELL: Color = glossy(0.62, 0.05, 0.04, 0.45);
+pub(crate) const SIGHT: Color = Color::from_rgb(0.35, 0.95, 1.0);
 pub(crate) const LABEL: Color = Color::from_rgb(0.72, 0.64, 0.44);
 pub(crate) const CORK: Color = Color::from_rgb(0.42, 0.26, 0.13);
 pub(crate) const COFFEE: Color = glossy(0.05, 0.022, 0.01, 0.6);
@@ -358,7 +370,7 @@ void fragment() {
 /// The shader function `mirrored`: how bright the lamps look from `p` along `r` (unit), a sharp
 /// image in a soft one. Written out lamp by lamp: indexing a constant array in a loop went wrong in
 /// one eye on the Quest (`gloves.rs`).
-fn mirrored() -> String {
+pub(crate) fn mirrored() -> String {
     let mut code = String::from(
         "mediump float mirrored(vec3 p, mediump vec3 r) {\n\tmediump float sum = 0.0;\n\tmediump vec3 d;\n\t\
          mediump float a;\n\tmediump float c;\n",

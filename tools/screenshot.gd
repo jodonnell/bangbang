@@ -1,7 +1,7 @@
 extends SceneTree
 ## Renders the main scene in a window and saves shots to build/screens/ (`make screenshots`), for
 ## checking the look without playing: the room from the player's spot, the hands (open, closed,
-## holding things) and the stress level's enemies. Needs a display, so it is not part of
+## holding things), the pistol and the SMG close up and the stress level's enemies. Needs a display, so it is not part of
 ## `make validate`.
 
 const OUT_DIR := "res://build/screens"
@@ -28,6 +28,12 @@ func _initialize() -> void:
 	await _shot("hands_fist", close, left, right, 1.0, 1.0)
 	for i in 7:
 		await _hold(i, close, left, right)
+	_close()
+	await _open()
+	await _gun(0, "pistol", close, left, right)
+	_close()
+	await _open()
+	await _gun(_prop("smg"), "smg", close, left, right)
 	_close()
 	await _open()
 	_game.world().set_stress(true)
@@ -77,6 +83,74 @@ func _hold(i: int, head: Transform3D, left: Vector3, right: Vector3) -> void:
 	_save("hold_%d" % i)
 	_pose(head, _hand(left, 0.0, 0.0), _hand(right, 0.0, 0.0))
 	await _frames(4)
+
+
+## The first prop of `kind`.
+func _prop(kind: String) -> int:
+	for i in _game.world().prop_count():
+		if _game.world().prop_info(i)["kind"] == kind:
+			return i
+	return -1
+
+
+## Gun `prop` from close by, without the glove: each side, along the sights, and fired empty.
+func _gun(prop: int, name: String, head: Transform3D, left: Vector3, right: Vector3) -> void:
+	var at := _game.world().prop_view(prop).global_position
+	_pose(head, _hand(left, 0.0, 0.0), _hand(at, 0.0, 0.0))
+	await _frames(4)
+	_pose(head, _hand(left, 0.0, 0.0), _hand(at, 0.0, 1.0))
+	await _frames(4)
+	_pose(head, _hand(left, 0.0, 0.0), _hand(right, 0.0, 1.0))
+	await _frames(SETTLE)
+	var camera := Camera3D.new()
+	camera.near = 0.01
+	camera.fov = 40
+	root.add_child(camera)
+	camera.make_current()
+	var gloves: Array[Node3D] = [_game.rig().get_node("LeftHand/Glove"), _game.rig().get_node("RightHand/Glove")]
+	var gun := _game.world().prop_view(prop)
+	# Further off for a longer gun.
+	var off := gun.mesh.get_aabb().size.z / 0.2
+	var from := {
+		"left": Vector3(-0.30, 0.06, 0.04),
+		"right": Vector3(0.30, 0.08, -0.04),
+		"front": Vector3(-0.13, 0.08, -0.30),
+		"sights": Vector3(-0.03, 0.10, 0.30),
+	}
+	for glove in gloves:
+		glove.visible = false
+	_game.world().start_object_view().visible = false
+	for side: String in from:
+		camera.global_position = gun.global_transform * ((from[side] as Vector3) * off)
+		camera.look_at(gun.global_transform * Vector3(0, -0.015, -0.01))
+		await _frames(3)
+		_save(name + "_" + side)
+	# A shot, a moment after: the case in the air beside the open slide.
+	camera.global_position = gun.global_transform * (Vector3(0.12, 0.16, 0.34) * off)
+	camera.look_at(gun.global_transform * Vector3(0.03, 0.02, -0.02))
+	gloves[1].visible = true
+	for i in 12:
+		_pose(head, _hand(left + Vector3(0, 0.02 * i, 0), 0.0, 0.0), _hand(right, 1.0, 1.0))
+		await _frames(1)
+		if i % 3 == 2:
+			_save("%s_shot_%d" % [name, i])
+	# The left hand waves, so that world time passes and the gun gets ready again.
+	for i in 600:
+		var wave := left + Vector3(0, 0.15 * sin(i * 0.3), 0)
+		_pose(head, _hand(wave, 0.0, 0.0), _hand(right, 1.0 if i % 60 < 30 else 0.0, 1.0))
+		await _frames(1)
+	print("The slide, empty: ", _game.world().prop_action(prop)["slide"])
+	camera.global_position = gun.global_transform * (Vector3(0.22, 0.13, 0.17) * off)
+	camera.look_at(gun.global_transform * Vector3(0, 0.0, 0.0))
+	gloves[1].visible = true
+	await _frames(3)
+	_save(name + "_empty")
+	gloves[1].visible = false
+	camera.global_position = gun.global_transform * ((from["left"] as Vector3) * off)
+	camera.look_at(gun.global_transform * Vector3(0, -0.015, -0.01))
+	await _frames(3)
+	_save(name + "_empty_left")
+	camera.free()
 
 
 func _frames(n: int) -> void:

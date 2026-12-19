@@ -334,6 +334,9 @@ func _grab_fire_and_kill() -> void:
 	# Fire ahead, into the front wall.
 	_pose(AIM_HAND, Basis.IDENTITY, true, false, _waving(), false)
 	await _frames(1)
+	var action := _world.prop_action(pistol)
+	_check(action["slide"] == 0.0 and action["trigger"] == 0.0, "a ready pistol is closed (%s)" % action)
+	_check(_world.prop_action(pistol + 1).is_empty(), "a shotgun has no such parts")
 	_check(_drawn_bullets() == 0, "no bullet drawn before the shot")
 	_pose(AIM_HAND, Basis.IDENTITY, true, true, _waving(), false)
 	await _frames(1)
@@ -345,9 +348,15 @@ func _grab_fire_and_kill() -> void:
 	_check(_world.bullet_field().multimesh.visible_instance_count == 1, "only the live slot is drawn")
 	_check(_world.flash_counts()["up"] == 1, "a muzzle flash")
 	_check(_hapt("fire", "right") == 1, "a fire pulse on the right hand")
+	var cases := _world.casings()
+	_check(cases.size() == 1 and cases[0]["flying"], "a case flies out of it (%s)" % [cases])
+	_check(_world.prop_action(pistol)["trigger"] == 1.0, "its trigger follows the finger")
+	var opened := 0.0
 	for i in 4:
 		_pose(AIM_HAND, Basis.IDENTITY, true, false, _waving(), false)
 		await _frames(1)
+		opened = maxf(opened, _world.prop_action(pistol)["slide"])
+	_check(opened > 0.3, "the shot throws its slide back (%.2f)" % opened)
 	_check(_world.flash_counts()["up"] == 0, "the flash is gone a few frames later")
 
 	# The first enemy walks to its standoff behind the left cover and aims: shoot its head.
@@ -362,6 +371,13 @@ func _grab_fire_and_kill() -> void:
 		frames += 1
 		if not _gauge_follows(fills):
 			gauge_off += 1
+	_check(_world.prop_action(pistol)["slide"] == 0.0, "the slide is closed again once it is ready")
+	cases = _world.casings()
+	_check(cases.size() == 1 and not cases[0]["flying"], "its case has come to rest (%s)" % [cases])
+	if cases.size() == 1:
+		var case_at: Vector3 = cases[0]["at"]
+		_check(case_at.x > AIM_HAND.x, "to the right of the gun")
+		_check(case_at.y > 0.0 and case_at.y < AIM_HAND.y - 0.2, "on something below it")
 	_check(gauge_off == 0, "the gauge follows the time scale (%d frames off)" % gauge_off)
 	_check(fills.size() >= 3, "through its changes (%d fills seen)" % fills.size())
 	_check(_world.enemy_info(0)["state"] == "aiming", "the first enemy comes in and aims (%d frames)" % frames)
@@ -584,6 +600,7 @@ func _bot_playthrough() -> void:
 	_check(_world.world_usec() == 0, "with world time back at 0")
 	_check(_world.live_bullets() == 0 and _drawn_bullets() == 0, "no bullet left or drawn")
 	_check(_world.enemies_shown() == 0, "no enemy shown")
+	_check(_world.casings().is_empty(), "no spent case left")
 	_check(_world.start_object_view().visible, "the start object shows")
 	var resting := 0
 	for i in _world.prop_count():

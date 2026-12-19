@@ -6,8 +6,8 @@
 //! comparison.
 //!
 //! The meshes are built of primitives with distinct silhouettes, one per kind, made once and
-//! shared: a pistol (slide, sights, angled wooden grip), a shotgun (long double tube, wooden pump
-//! and stock), an SMG (boxy body, long magazine ahead of the grip), a corked bottle, an ashtray, a
+//! shared: a pistol and an SMG (`pistol.rs`, `smg.rs`: their own material, and parts that move), a
+//! shotgun (long double tube, wooden pump and stock), a corked bottle, an ashtray, a
 //! mug of coffee and a bat with a taped handle. A gun's
 //! mesh is built from its stats, so its barrel ends at the core's muzzle and its handle sits at
 //! the hand: in a prop's local frame (Godot's: x right, y up, -z forward, the origin at the prop's
@@ -24,17 +24,19 @@ use godot::prelude::*;
 use crate::convert::{axis_basis, frame_basis, metres, unit};
 use crate::enemy_views::ArmRig;
 use crate::gloves::held_turn;
+use crate::gunsmith::{Action, Style};
 use crate::look;
 use crate::mesh::MeshBuilder;
+use crate::{pistol, smg};
 
 /// One mesh per prop kind, by `PropKind::index`.
-pub(crate) fn prop_meshes(t: &WorldTunables) -> [Gd<ArrayMesh>; PROP_KINDS] {
+fn prop_meshes(t: &WorldTunables) -> [Gd<ArrayMesh>; PROP_KINDS] {
     PropKind::ALL.map(|kind| {
         let mut b = MeshBuilder::new();
         match kind {
-            PropKind::Pistol => pistol(&mut b, &t.guns.pistol),
+            PropKind::Pistol => return pistol::build(&t.guns.pistol).commit_custom(),
             PropKind::Shotgun => shotgun(&mut b, &t.guns.shotgun),
-            PropKind::Smg => smg(&mut b, &t.guns.smg),
+            PropKind::Smg => return smg::build(&t.guns.smg).commit_custom(),
             PropKind::Bottle => bottle(&mut b),
             PropKind::Ashtray => ashtray(&mut b),
             PropKind::Mug => mug(&mut b),
@@ -238,146 +240,6 @@ fn trigger(b: &mut MeshBuilder, under: f32, z0: f32, z1: f32) {
     );
 }
 
-fn pistol(b: &mut MeshBuilder, s: &GunStats) {
-    let muzzle = local(s.muzzle, s.grip);
-    let hand = local(Vec3::ZERO, s.grip);
-    let back = hand.z + 0.035;
-    let length = back - muzzle.z;
-    let mid = (back + muzzle.z) / 2.0;
-    // The slide over the frame, its top edges cut back.
-    let slide =
-        |width: f32, height: f32, y: f32, shorter: f32, color: Color, b: &mut MeshBuilder| {
-            b.block(
-                Vector3::new(0.0, muzzle.y + y, mid),
-                Vector3::new(width, height, length - shorter),
-                Basis::IDENTITY,
-                color,
-            );
-        };
-    slide(0.027, 0.020, -0.001, 0.004, look::GUN_SLIDE, b);
-    slide(0.019, 0.006, 0.012, 0.006, look::GUN_SLIDE, b);
-    slide(0.023, 0.018, -0.02, 0.016, look::GUN, b);
-    barrel(b, (mid, muzzle.z), muzzle.y, 0.0075, look::GUN);
-    // Grooves at the slide's back, the ejection port, and the sights.
-    for i in 0_u8..5 {
-        b.block(
-            Vector3::new(0.0, muzzle.y - 0.001, back - 0.012 - 0.007 * f32::from(i)),
-            Vector3::new(0.0285, 0.016, 0.003),
-            Basis::IDENTITY,
-            look::GUN_DARK,
-        );
-    }
-    b.block(
-        Vector3::new(0.006, muzzle.y + 0.006, mid - 0.01),
-        Vector3::new(0.0165, 0.0135, 0.036),
-        Basis::IDENTITY,
-        look::GUN_DARK,
-    );
-    for (z, wide) in [(muzzle.z + 0.012, 0.003), (back - 0.01, 0.013)] {
-        b.block(
-            Vector3::new(0.0, muzzle.y + 0.018, z),
-            Vector3::new(wide, 0.007, 0.006),
-            Basis::IDENTITY,
-            look::GUN_DARK,
-        );
-    }
-    trigger(b, muzzle.y - 0.028, hand.z - 0.012, hand.z - 0.062);
-    let tilt = Basis::from_axis_angle(Vector3::RIGHT, -0.26);
-    let grip = hand + Vector3::new(0.0, -0.01, 0.0);
-    b.block(grip, Vector3::new(0.022, 0.1, 0.036), tilt, look::GUN);
-    b.block(
-        grip,
-        Vector3::new(0.028, 0.078, 0.027),
-        tilt,
-        look::GUN_GRIP,
-    );
-    b.block(
-        grip + tilt * Vector3::new(0.0, -0.052, 0.0),
-        Vector3::new(0.026, 0.007, 0.04),
-        tilt,
-        look::GUN_DARK,
-    );
-}
-
-fn smg(b: &mut MeshBuilder, s: &GunStats) {
-    let muzzle = local(s.muzzle, s.grip);
-    let hand = local(Vec3::ZERO, s.grip);
-    let back = hand.z + 0.06;
-    let front = muzzle.z + 0.035;
-    let mid = (back + front) / 2.0;
-    let length = back - front;
-    for (width, height, y, shorter, color) in [
-        (0.044, 0.044, -0.012, 0.0, look::GUN),
-        (0.032, 0.008, 0.013, 0.006, look::GUN),
-        (0.036, 0.026, -0.047, 0.03, look::GUN_DARK),
-    ] {
-        b.block(
-            Vector3::new(0.0, muzzle.y + y, mid),
-            Vector3::new(width, height, length - shorter),
-            Basis::IDENTITY,
-            color,
-        );
-    }
-    barrel(b, (front, muzzle.z), muzzle.y, 0.011, look::GUN_SLIDE);
-    let collar = Transform3D::new(Basis::IDENTITY, Vector3::new(0.0, muzzle.y, 0.0));
-    b.tube(
-        (front + 0.001, front - 0.009),
-        (0.017, 0.017),
-        12,
-        collar,
-        look::GUN,
-    );
-    // The bolt's slot and handle, and the sights.
-    b.block(
-        Vector3::new(0.0, muzzle.y - 0.004, mid - 0.02),
-        Vector3::new(0.0455, 0.01, 0.07),
-        Basis::IDENTITY,
-        look::GUN_DARK,
-    );
-    b.block(
-        Vector3::new(0.024, muzzle.y - 0.004, mid - 0.035),
-        Vector3::new(0.01, 0.01, 0.01),
-        Basis::IDENTITY,
-        look::GUN_SLIDE,
-    );
-    for (z, wide) in [(front + 0.012, 0.004), (back - 0.014, 0.018)] {
-        b.block(
-            Vector3::new(0.0, muzzle.y + 0.022, z),
-            Vector3::new(wide, 0.012, 0.008),
-            Basis::IDENTITY,
-            look::GUN_DARK,
-        );
-    }
-    trigger(b, muzzle.y - 0.058, hand.z - 0.014, hand.z - 0.06);
-    b.block(
-        hand,
-        Vector3::new(0.024, 0.09, 0.038),
-        Basis::IDENTITY,
-        look::GUN,
-    );
-    b.block(
-        hand + Vector3::new(0.0, -0.006, 0.0),
-        Vector3::new(0.03, 0.074, 0.029),
-        Basis::IDENTITY,
-        look::GUN_GRIP,
-    );
-    let magazine = Vector3::new(0.0, muzzle.y - 0.06 - 0.08, hand.z - 0.1);
-    b.block(
-        magazine,
-        Vector3::new(0.022, 0.16, 0.035),
-        Basis::IDENTITY,
-        look::GUN_SLIDE,
-    );
-    for i in 0_u8..4 {
-        b.block(
-            magazine + Vector3::new(0.0, 0.03 - 0.03 * f32::from(i), 0.0),
-            Vector3::new(0.0245, 0.005, 0.0365),
-            Basis::IDENTITY,
-            look::GUN,
-        );
-    }
-}
-
 fn shotgun(b: &mut MeshBuilder, s: &GunStats) {
     let muzzle = local(s.muzzle, s.grip);
     let hand = local(Vec3::ZERO, s.grip);
@@ -506,6 +368,9 @@ pub(crate) struct PropViews {
     shown: Vec<bool>,
     /// What each view last drew (a resting prop that is unchanged is skipped).
     last: Vec<Option<Prop>>,
+    /// A pistol's or an SMG's own material, and how its parts stand in it.
+    actions: Vec<Option<(Gd<ShaderMaterial>, Option<Action>)>>,
+    action_name: StringName,
 }
 
 impl PropViews {
@@ -517,11 +382,19 @@ impl PropViews {
     ) -> Self {
         let meshes = prop_meshes(world.tunables());
         let mut nodes = Vec::with_capacity(world.props().len());
+        let mut actions = Vec::with_capacity(world.props().len());
+        let style = Style::new();
         for (i, p) in world.props().iter().enumerate() {
             let mut node = MeshInstance3D::new_alloc();
             node.set_name(&format!("Prop{i}"));
             node.set_mesh(&meshes[p.kind.index()]);
-            node.set_material_override(material);
+            let own = p
+                .kind
+                .gun()
+                .is_some_and(Action::has)
+                .then(|| style.material());
+            node.set_material_override(own.as_ref().unwrap_or(material));
+            actions.push(own.map(|m| (m, None)));
             node.set_cast_shadows_setting(
                 godot::classes::geometry_instance_3d::ShadowCastingSetting::OFF,
             );
@@ -535,6 +408,8 @@ impl PropViews {
             nodes,
             shown: vec![false; n],
             last: vec![None; n],
+            actions,
+            action_name: StringName::from("action"),
         }
     }
 
@@ -542,9 +417,30 @@ impl PropViews {
         self.nodes.get(i).cloned()
     }
 
-    /// Moves each view to its prop (an enemy's gun into its hand, posed by `arms`).
-    pub(crate) fn sync(&mut self, world: &World, arms: &ArmRig) {
+    /// How prop `i`'s parts stand, if they move.
+    pub(crate) fn action(&self, i: usize) -> Option<Action> {
+        self.actions.get(i)?.as_ref()?.1
+    }
+
+    /// Moves each view to its prop (an enemy's gun into its hand, posed by `arms`), and a gun's
+    /// parts with its state and the `triggers` (how far each hand's is pulled, 0 to 1).
+    pub(crate) fn sync(&mut self, world: &World, arms: &ArmRig, triggers: [f32; 2]) {
         for (i, p) in world.props().iter().enumerate() {
+            if let (Some(kind), Some(Some((material, shown)))) =
+                (p.kind.gun(), self.actions.get_mut(i))
+            {
+                let trigger = match p.state {
+                    PropState::Held { hand, .. } => triggers[hand.index()],
+                    _ => 0.0,
+                };
+                let stats = world.tunables().guns.stats(kind);
+                let action = Action::of(kind, &p.gun, stats, world.now_us(), trigger);
+                if shown.is_none_or(|s| !action.is_like(&s)) {
+                    *shown = Some(action);
+                    material
+                        .set_shader_parameter(&self.action_name, &action.uniform().to_variant());
+                }
+            }
             let Some(node) = self.nodes.get_mut(i) else {
                 break;
             };
@@ -563,6 +459,12 @@ impl PropViews {
                 node.set_visible(show);
             }
         }
+    }
+
+    /// Where prop `i` is drawn as the world stands, or `None` when it is hidden.
+    pub(crate) fn transform(&self, world: &World, i: usize, arms: &ArmRig) -> Option<Transform3D> {
+        let p = world.props().get(i)?;
+        prop_transform(world, p, arms, &self.rest[p.kind.index()])
     }
 
     /// Forgets what was drawn, so the next sync moves every view (a restart).

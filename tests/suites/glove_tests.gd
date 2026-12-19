@@ -104,6 +104,11 @@ func _holds() -> void:
 			var ready := _curl()
 			await _pose(at, 1.0, 1.0)
 			_check(_curl()[INDEX] > ready[INDEX] + 0.1, "the finger pulls the trigger")
+		if kind == "smg":
+			_check(_world.prop_action(i)["fired"] == 0.0, "a full SMG")
+			await _pose(at, 1.0, 1.0)
+			var action := _world.prop_action(i)
+			_check(action["trigger"] == 1.0 and action["fired"] > 0.0, "the SMG's parts move as it fires (%s)" % action)
 		await _pose(RIGHT_AT, 0.0, 0.0)
 		_check(_rig.glove_info(1)["hold"] == "nothing", "let go of the %s" % kind)
 
