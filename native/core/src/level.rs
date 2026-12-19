@@ -379,7 +379,11 @@ mod tests {
             assert!(level.enemies.iter().any(|e| e.kind == kind), "{kind:?}");
         }
         let kinds: Vec<_> = level.props.iter().map(|p| p.kind).collect();
-        for k in PropKind::ALL {
+        // Every kind but magazines: those are in the pistols and on the belt.
+        for k in PropKind::ALL
+            .into_iter()
+            .filter(|k| *k != PropKind::Magazine)
+        {
             assert!(kinds.contains(&k), "{k:?} on the table");
         }
         // Every doorway, waypoint and the start object are inside the room and outside every box.

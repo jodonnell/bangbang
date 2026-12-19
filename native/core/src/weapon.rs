@@ -2,8 +2,8 @@
 //! shotgun's fixed pellet pattern.
 //!
 //! A gun is a prop (see `prop`) with a [`Gun`] state. Ammo counts trigger pulls: rounds for the
-//! pistol, shells for the shotgun, bursts for the SMG. Guns don't reload: an empty one clicks, and
-//! you throw it.
+//! pistol, shells for the shotgun, bursts for the SMG. An empty gun clicks. The pistol takes
+//! magazines (`reload`); the others don't reload, and you throw them.
 //!
 //! Everything a gun waits for (its cooldown, the gaps in a burst) is measured in **world** time, so
 //! a still player can't empty a gun into a frozen room: each shot buys a burst of world time, and
@@ -32,6 +32,14 @@ pub enum GunKind {
     Pistol,
     Shotgun,
     Smg,
+}
+
+impl GunKind {
+    /// Whether it is loaded by magazines (`reload`).
+    #[must_use]
+    pub fn takes_magazines(self) -> bool {
+        matches!(self, Self::Pistol)
+    }
 }
 
 /// One gun kind's numbers.
@@ -94,7 +102,7 @@ impl Default for WeaponTunables {
     fn default() -> Self {
         Self {
             pistol: GunStats {
-                shots: 5,
+                shots: 8,
                 pellets: 1,
                 burst: 1,
                 burst_interval_us: 0,
@@ -165,8 +173,15 @@ pub enum Pull {
 /// One gun's state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Gun {
-    /// Trigger pulls left.
+    /// Trigger pulls left, the one in the chamber among them.
     pub shots_left: u8,
+    /// Whether the next one is in the chamber: the pistol's slide brings it up from the magazine as
+    /// it closes, after a shot or drawn by hand.
+    pub chambered: bool,
+    /// The magazine in it (a prop's index), if it takes them and has one.
+    pub magazine: Option<usize>,
+    /// Trigger pulls that have fired so far.
+    pub pulls: u16,
     /// World µs from which the next pull fires.
     pub ready_at_us: i64,
     /// Rounds of the current burst still to fire.
@@ -181,19 +196,48 @@ impl Gun {
     pub fn new(stats: &GunStats) -> Self {
         Self {
             shots_left: stats.shots,
+            chambered: stats.shots > 0,
             ..Self::default()
         }
     }
 
+    /// Whether it has rounds but none in the chamber: its slide is back, and waits to be drawn.
+    #[must_use]
+    pub fn needs_slide(&self) -> bool {
+        !self.chambered && self.shots_left > 0
+    }
+
+    /// Takes its magazine out: which, and the rounds in it. The round in the chamber stays.
+    pub fn take_magazine(&mut self) -> Option<(usize, u8)> {
+        let magazine = self.magazine.take()?;
+        let chamber = u8::from(self.chambered);
+        let rounds = self.shots_left.saturating_sub(chamber);
+        self.shots_left = chamber;
+        Some((magazine, rounds))
+    }
+
+    /// Puts `magazine` in, with `rounds` in it.
+    pub fn insert(&mut self, magazine: usize, rounds: u8) {
+        self.magazine = Some(magazine);
+        self.shots_left = self.shots_left.saturating_add(rounds);
+    }
+
+    /// The slide was drawn and let go: the next round goes into the chamber, if there is one.
+    pub fn draw_slide(&mut self) {
+        self.chambered = self.shots_left > 0;
+    }
+
     /// The trigger was pressed at world time `now_us`.
     pub fn pull(&mut self, stats: &GunStats, now_us: i64) -> Pull {
-        if self.shots_left == 0 {
+        if !self.chambered {
             return Pull::Click;
         }
         if now_us < self.ready_at_us {
             return Pull::Cooling;
         }
         self.shots_left -= 1;
+        self.chambered = self.shots_left > 0;
+        self.pulls = self.pulls.saturating_add(1);
         self.ready_at_us = now_us + i64::from(stats.cooldown_us);
         self.burst_left = stats.burst.saturating_sub(1);
         self.next_round_us = now_us + i64::from(stats.burst_interval_us);
@@ -254,7 +298,7 @@ mod tests {
     fn ammo_per_kind_and_an_empty_click() {
         let t = stats();
         for (kind, shots) in [
-            (GunKind::Pistol, 5),
+            (GunKind::Pistol, 8),
             (GunKind::Shotgun, 2),
             (GunKind::Smg, 3),
         ] {
@@ -284,7 +328,7 @@ mod tests {
         assert_eq!(gun.pull(s, 1_000), Pull::Fired);
         let ready = 1_000 + i64::from(s.cooldown_us);
         assert_eq!(gun.pull(s, ready - 1), Pull::Cooling);
-        assert_eq!(gun.shots_left, 4, "a pull while cooling costs nothing");
+        assert_eq!(gun.shots_left, 7, "a pull while cooling costs nothing");
         assert_eq!(gun.pull(s, ready), Pull::Fired);
     }
 
@@ -322,6 +366,37 @@ mod tests {
         assert_eq!(usize::from(s.burst), MAX_BURST);
         assert_eq!(s.pellets, 1);
         assert_eq!(s.cooldown_us, 3 * s.burst_interval_us);
+    }
+
+    #[test]
+    fn a_magazine_comes_out_but_the_chambered_round_stays() {
+        let t = stats();
+        let s = &t.pistol;
+        let mut gun = Gun::new(s);
+        assert_eq!(gun.take_magazine(), None, "none in it");
+        gun.magazine = Some(3);
+        gun.pull(s, 0);
+        assert_eq!(gun.take_magazine(), Some((3, 6)), "seven left, one up");
+        assert_eq!(gun.shots_left, 1);
+        // Reloaded with a round up: ready at once, with one more than a magazine holds.
+        gun.insert(4, s.shots);
+        assert!(!gun.needs_slide());
+        assert_eq!(gun.shots_left, 9);
+        let mut now = i64::from(s.cooldown_us);
+        while gun.pull(s, now) == Pull::Fired {
+            now += i64::from(s.cooldown_us);
+        }
+        assert_eq!(gun.pulls, 10);
+        assert_eq!(gun.take_magazine(), Some((4, 0)));
+        // Reloaded empty: it clicks until the slide is drawn.
+        gun.draw_slide();
+        assert!(!gun.chambered, "nothing to bring up");
+        gun.insert(3, 6);
+        assert!(gun.needs_slide());
+        assert_eq!(gun.pull(s, now), Pull::Click);
+        gun.draw_slide();
+        assert_eq!(gun.pull(s, now), Pull::Fired);
+        assert_eq!(gun.shots_left, 5);
     }
 
     /// The angle between two vectors, in degrees.

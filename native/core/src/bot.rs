@@ -12,13 +12,15 @@
 //!   and holds it at the table's near edge to shoot: gunmen first (the one about to fire first),
 //!   each as soon as there is a clear line to it, one shot each (it waits for a shot to land
 //!   before shooting at the same enemy again). Brawlers are left to the fists.
-//! - An empty gun is dropped, and the next one taken.
+//! - An empty pistol is reloaded while there are magazines on the belt and no brawler is near; any
+//!   other empty gun is dropped, and the next one taken.
 
 use crate::clock::Poses;
-use crate::enemy::{aim_frame, EnemyKind, EnemyState, MAX_ENEMIES};
+use crate::enemy::{aim_frame, Enemy, EnemyKind, EnemyState, MAX_ENEMIES};
 use crate::fixed::{Vec3, DIR_ONE, US_PER_S};
 use crate::level::LevelDesc;
 use crate::prop::{Hand, PropState};
+use crate::reloader::Reloader;
 use crate::shape::sweep_box;
 use crate::world::{Event, HandInput, Phase, TickInput, World, WorldTunables};
 
@@ -45,6 +47,7 @@ pub struct Bot {
     pending_until: [i64; MAX_ENEMIES],
     /// The enemy a burst in progress is aimed at.
     burst_target: Option<usize>,
+    reloader: Option<Reloader>,
 }
 
 impl Bot {
@@ -63,6 +66,7 @@ impl Bot {
             right_hand: HandInput::default(),
             pending_until: [i64::MIN; MAX_ENEMIES],
             burst_target: None,
+            reloader: None,
         }
     }
 
@@ -90,9 +94,10 @@ impl Bot {
             Phase::Playing => self.play_right(world),
             _ => self.press_start(world),
         }
+        let was = self.left;
         self.left = self.punch_or_wave(world);
         let eyes = self.eyes();
-        TickInput {
+        let mut input = TickInput {
             tick_us: BOT_TICK_US,
             poses: Poses {
                 eyes,
@@ -102,7 +107,21 @@ impl Bot {
             },
             hands: [HandInput::default(), self.right_hand],
             action: false,
+        };
+        if let Some(mut reloader) = self.reloader {
+            input.poses.left_hand = was;
+            match reloader.drive(world, &mut input) {
+                Some((_, at)) => {
+                    self.left = at;
+                    self.reloader = Some(reloader);
+                }
+                None => {
+                    self.reloader = None;
+                    input.poses.left_hand = self.left;
+                }
+            }
         }
+        input
     }
 
     /// Presses the right grip on the start object (opening the hand for a tick first if its grip
@@ -120,8 +139,15 @@ impl Bot {
         match held {
             Some(p) => {
                 let gun = world.props()[p].gun;
-                if world.props()[p].kind.gun().is_none()
-                    || (gun.shots_left == 0 && gun.burst_left == 0)
+                if self.brawler(world).is_some() {
+                    self.reloader = None;
+                } else if !gun.chambered && gun.burst_left == 0 && self.reloader.is_none() {
+                    self.reloader = Reloader::start(world);
+                }
+                if self.reloader.is_some() {
+                    return;
+                }
+                if world.props()[p].kind.gun().is_none() || (!gun.chambered && gun.burst_left == 0)
                 {
                     // Empty (or not a gun): let go, still, so it drops.
                     self.right_hand.grip = false;
@@ -186,7 +212,7 @@ impl Bot {
         let frame = aim_frame(muzzle, aim);
         self.right_hand.forward = frame.forward;
         self.right_hand.up = frame.up;
-        let ready = p.gun.shots_left > 0 && now >= p.gun.ready_at_us && !bursting;
+        let ready = p.gun.chambered && now >= p.gun.ready_at_us && !bursting;
         if ready && !world.hand(Hand::Right).trigger {
             self.right_hand.trigger = true;
             self.burst_target = Some(enemy);
@@ -244,17 +270,21 @@ impl Bot {
         })
     }
 
+    /// A brawler within the left hand's reach.
+    fn brawler<'a>(&self, world: &'a World) -> Option<&'a Enemy> {
+        let eyes = self.eyes();
+        world
+            .enemies()
+            .iter()
+            .find(|e| e.is_active() && e.gun.is_none() && flat(e.pos - eyes) <= PUNCH_REACH_MM)
+    }
+
     /// The left hand: into a brawler's head if one is within reach, else waving (3 m/s, ±150 mm)
     /// to keep world time running.
     fn punch_or_wave(&self, world: &World) -> Vec3 {
-        let eyes = self.eyes();
         let t = &world.tunables().enemies;
         if world.phase() == Phase::Playing {
-            let brawler = world
-                .enemies()
-                .iter()
-                .find(|e| e.is_active() && e.gun.is_none() && flat(e.pos - eyes) <= PUNCH_REACH_MM);
-            if let Some(e) = brawler {
+            if let Some(e) = self.brawler(world) {
                 return e.pos + Vec3::new(0, t.head_height_mm, 0);
             }
         }

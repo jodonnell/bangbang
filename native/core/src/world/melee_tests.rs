@@ -1042,6 +1042,7 @@ impl Swinger {
         };
         r.pos[self.hand] = pos;
         r.hands[self.hand] = HandInput {
+            eject: false,
             forward,
             up,
             fist: None,

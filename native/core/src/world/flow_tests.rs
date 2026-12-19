@@ -1625,5 +1625,5 @@ fn the_event_budget_covers_twelve_active_enemies() {
     assert_eq!(ACTIVE_ENEMY_CAPACITY, 12);
     // Every bullet in the pool, 8 turret shots, and each enemy's pellets.
     assert_eq!(DEFLECT_EVENTS, 512 + 8 + 12 * MAX_ENEMY_STEPS * MAX_PELLETS);
-    assert_eq!(MAX_EVENTS_PER_TICK, 2_428);
+    assert_eq!(MAX_EVENTS_PER_TICK, 2_434);
 }

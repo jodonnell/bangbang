@@ -303,6 +303,7 @@ func _controllers() -> void:
 		tracker.set_input(&"trigger_click", true)
 		tracker.set_input(&"grip", 0.5)
 		tracker.set_input(&"grip_click", true)
+		tracker.set_input(&"ax_button", true)
 		var hand: Dictionary = _rig.read_trackers()[side]
 		_check(hand["tracked"], "the %s controller is tracked" % side)
 		var at: Transform3D = hand["transform"]
@@ -312,4 +313,5 @@ func _controllers() -> void:
 		_check_near(hand["trigger"], 0.75, TOLERANCE, "the %s controller's trigger" % side)
 		_check_near(hand["grip"], 0.5, TOLERANCE, "the %s controller's grip" % side)
 		_check(hand["trigger_pressed"] and hand["grip_pressed"], "the %s controller's buttons" % side)
+		_check(hand["eject"], "the %s controller's A or X drops the magazine" % side)
 		XRServer.remove_tracker(tracker)

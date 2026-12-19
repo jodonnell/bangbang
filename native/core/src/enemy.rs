@@ -110,6 +110,8 @@ pub struct EnemyTunables {
     /// where a hand can catch it (mm).
     pub drop_ahead_mm: i32,
     pub drop_below_eyes_mm: i32,
+    /// Rounds in an enemy's pistol: fewer than a full magazine, so it runs dry sooner.
+    pub pistol_shots: u8,
 }
 
 impl Default for EnemyTunables {
@@ -137,6 +139,7 @@ impl Default for EnemyTunables {
             drop_flight_us: 800_000, // The arc tops out about 0.8 m above the hand.
             drop_ahead_mm: 400,
             drop_below_eyes_mm: 400,
+            pistol_shots: 5,
         }
     }
 }

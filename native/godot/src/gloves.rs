@@ -80,6 +80,11 @@ pub(crate) const GRIP_TILT: f32 = 1.05;
 const WATCH_TURN: f32 = 1.45;
 /// A hand on a gun's handle, forward on to it and down to the trigger ([`Pose`]'s shift).
 const GUN_SHIFT: [f32; 3] = [0.002, -0.013, 0.010];
+/// The thumb on a gun's handle, round behind it and along its left side (in the right hand), worked
+/// out so that its skin stays outside the guns' metal: how its root joint is turned (axis times
+/// radians, in the grip frame), and how far its other two bend.
+const GUN_THUMB: ([f32; 3], [f32; 2]) = ([0.275, 0.601, -0.051], [0.891, 0.463]);
+const SMG_THUMB: ([f32; 3], [f32; 2]) = ([0.667, 0.835, 0.126], [0.990, 0.385]);
 /// How fast a glove takes its pose (a part of the way left, a second).
 const SPEED: f32 = 28.0;
 /// Changes smaller than this aren't sent.
@@ -125,6 +130,10 @@ pub(crate) enum Hold {
     Mug,
     /// An ashtray, its bottom in the palm and the fingers over its rim.
     Ashtray,
+    /// A pistol's magazine, by its lower half.
+    Magazine,
+    /// A pistol's slide, from above.
+    Slide,
 }
 
 impl Hold {
@@ -137,6 +146,7 @@ impl Hold {
             PropKind::Bottle => Self::Bottle,
             PropKind::Mug => Self::Mug,
             PropKind::Ashtray => Self::Ashtray,
+            PropKind::Magazine => Self::Magazine,
         }
     }
 
@@ -149,6 +159,8 @@ impl Hold {
             Self::Bottle => "bottle",
             Self::Mug => "mug",
             Self::Ashtray => "ashtray",
+            Self::Magazine => "magazine",
+            Self::Slide => "slide",
         }
     }
 }
@@ -180,6 +192,10 @@ struct Pose {
     shift: Vector3,
     /// The thumb, the index finger and the others, 0 to 1.
     curl: Vector3,
+    /// How far the thumb's joints bend (radians), from the palm out.
+    thumb: Vector3,
+    /// How the thumb is turned at its root besides (axis times radians, as on the right hand).
+    swing: Vector3,
 }
 
 impl Pose {
@@ -201,12 +217,25 @@ impl Pose {
             Hold::Bottle => (GRIP_TILT, [0.030, 0.014, 0.0], [0.30, 0.50, 0.50]),
             Hold::Mug => (GRIP_TILT, [0.032, 0.014, 0.0], [0.28, 0.49, 0.49]),
             Hold::Ashtray => (GRIP_TILT, [0.034, 0.012, 0.0], [0.15, 0.42, 0.42]),
+            Hold::Magazine => (GRIP_TILT, [0.006, 0.004, 0.0], [0.45, 0.80, 0.80]),
+            Hold::Slide => (GRIP_TILT, [0.012, 0.006, 0.0], [0.40, 0.62, 0.62]),
         };
         let vector = |v: [f32; 3]| Vector3::new(v[0], v[1], v[2]);
+        let round_the_handle = match hold {
+            Hold::Gun => Some(GUN_THUMB),
+            Hold::Smg => Some(SMG_THUMB),
+            _ => None,
+        };
+        let (swing, thumb) = match round_the_handle {
+            Some((swing, [middle, last])) => (vector(swing), Vector3::new(0.0, middle, last)),
+            None => (Vector3::ZERO, vector(THUMB_BEND) * curl[0]),
+        };
         Self {
             tilt,
             shift: vector(shift),
             curl: vector(curl),
+            thumb,
+            swing,
         }
     }
 
@@ -216,6 +245,8 @@ impl Pose {
             tilt: self.tilt + (to.tilt - self.tilt) * part,
             shift: self.shift.lerp(to.shift, part),
             curl: self.curl.lerp(to.curl, part),
+            thumb: self.thumb.lerp(to.thumb, part),
+            swing: self.swing.lerp(to.swing, part),
         };
         if next.off(&to) < STILL {
             to
@@ -231,6 +262,8 @@ impl Pose {
             .abs()
             .max((self.shift - other.shift).length() * 100.0)
             .max(c.x.max(c.y).max(c.z))
+            .max((self.thumb - other.thumb).length())
+            .max((self.swing - other.swing).length())
     }
 }
 
@@ -242,6 +275,8 @@ pub(crate) struct Glove {
     wrist: Gd<Node3D>,
     material: Gd<ShaderMaterial>,
     curl_name: StringName,
+    thumb_name: StringName,
+    swing_name: StringName,
     /// +1 on the right hand, whose back is to +x, -1 on the left.
     side: f32,
     hold: Hold,
@@ -278,6 +313,8 @@ impl Glove {
             wrist,
             material,
             curl_name: StringName::from("curl"),
+            thumb_name: StringName::from("thumb"),
+            swing_name: StringName::from("swing"),
             side: back_sign(side),
             hold: Hold::Nothing,
             pose: Pose::of(Hold::Nothing, 0.0, 0.0),
@@ -320,6 +357,14 @@ impl Glove {
             .set_transform(Transform3D::new(turn, turn * shift));
         self.material
             .set_shader_parameter(&self.curl_name, &self.pose.curl.to_variant());
+        self.material
+            .set_shader_parameter(&self.thumb_name, &self.pose.thumb.to_variant());
+        // A turn seen in a mirror across x: the left hand's.
+        let s = self.pose.swing;
+        let axis = Vector3::new(s.x, s.y * self.side, s.z * self.side).normalized_or_zero();
+        let swing = Vector4::new(axis.x, axis.y, axis.z, s.length());
+        self.material
+            .set_shader_parameter(&self.swing_name, &swing.to_variant());
     }
 
     /// {hold, tilt (degrees up from the aim), curl (thumb, index, others)}. Allocates: for tests.
@@ -566,23 +611,37 @@ fn closing(joints: &[[Transform3D; 4]; FINGERS]) -> String {
     let mut code = String::from(
         "// How far the thumb, the index finger and the other three are closed, 0 to 1.\n\
          uniform vec3 curl = vec3(0.0);\n\
+         // How far the thumb's joints bend, and what it turns about at its root, how far (rad).\n\
+         uniform vec3 thumb = vec3(0.0);\n\
+         uniform vec4 swing = vec4(0.0);\n\
          void bend(inout vec3 v, inout vec3 n, vec3 pivot, vec3 axis, float a) {\n\
          \tv = pivot + turn(v - pivot, axis, a);\n\tn = turn(n, axis, a);\n}\n\
          void close_finger(inout vec3 v, inout vec3 n, vec4 follow) {\n",
     );
     for (finger, joints) in joints.iter().enumerate() {
-        let part = ["curl.x", "curl.y"].get(finger).unwrap_or(&"curl.z");
+        let part = if finger == 1 { "curl.y" } else { "curl.z" };
         let start = if finger == 0 { "\t" } else { " else " };
         // Writing to a String can't fail.
         let _ = writeln!(code, "{start}if (follow.w < {finger}.5) {{");
         for (k, name) in ["x", "y", "z"].iter().enumerate().rev() {
             let (joint, bend) = (&joints[k], bends(finger)[k]);
+            let angle = if finger == 0 {
+                format!("-thumb.{name}")
+            } else {
+                format!("{:?} * {part}", -bend)
+            };
             let _ = writeln!(
                 code,
-                "\t\tbend(v, n, {}, {}, {:?} * {part} * follow.{name});",
+                "\t\tbend(v, n, {}, {}, {angle} * follow.{name});",
                 vector(joint.origin),
                 vector(joint.basis.col_a().normalized_or_zero()),
-                -bend,
+            );
+        }
+        if finger == 0 {
+            let root = vector(joints[0].origin);
+            let _ = writeln!(
+                code,
+                "\t\tbend(v, n, {root}, swing.xyz, swing.w * follow.x);"
             );
         }
         code.push_str("\t}");
@@ -634,7 +693,7 @@ mod tests {
     #[test]
     fn the_shader_writes_every_joint_out() {
         let code = closing(&flat_hand());
-        assert_eq!(code.matches("\t\tbend(").count(), 15);
+        assert_eq!(code.matches("\t\tbend(").count(), 16);
         assert!(!code.contains("for (") && !code.contains('['), "{code}");
     }
 
@@ -646,6 +705,29 @@ mod tests {
             pose = pose.toward(to, 0.2);
         }
         assert_eq!(pose, to);
+    }
+
+    #[test]
+    fn only_a_gun_sends_the_thumb_round_its_handle() {
+        for hold in [
+            Hold::Nothing,
+            Hold::Bat,
+            Hold::Bottle,
+            Hold::Mug,
+            Hold::Ashtray,
+        ] {
+            let pose = Pose::of(hold, 1.0, 1.0);
+            assert_eq!(pose.swing, Vector3::ZERO);
+            assert!((pose.thumb.y - THUMB_BEND[1] * pose.curl.x).abs() < 1e-6);
+        }
+        for hold in [Hold::Gun, Hold::Smg] {
+            let (free, pulled) = (Pose::of(hold, 0.0, 1.0), Pose::of(hold, 1.0, 1.0));
+            assert!(free.swing.length() > 0.5);
+            assert_eq!(
+                free.swing, pulled.swing,
+                "the trigger leaves the thumb alone"
+            );
+        }
     }
 
     #[test]

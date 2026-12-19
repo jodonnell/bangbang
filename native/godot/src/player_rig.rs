@@ -3,7 +3,7 @@
 //!
 //! - **XR**: the headset and controllers through Godot's OpenXR interface, when it initialized
 //!   (the Quest build). The head is `XRServer`'s HMD transform; each hand is its controller
-//!   tracker's grip pose and its `trigger`, `trigger_click`, `grip` and `grip_click` actions
+//!   tracker's grip pose and its `trigger`, `trigger_click`, `grip`, `grip_click` and `ax_button` actions
 //!   (`openxr_action_map.tres`). The camera is an `XRCamera3D`, which Godot moves itself.
 //! - **Flat**: mouse and keyboard when it did not (the desktop, the tests, the smoke run); see
 //!   `flat.rs` for the bindings. `drive_flat()` replaces the devices with a test's controls.
@@ -327,7 +327,7 @@ impl PlayerRig {
     /// called again; an empty dictionary goes back to the devices. Keys (all optional): `look`
     /// (Vector2, radians this tick: x turns right, y tilts down), `walk` (Vector2: x right, y
     /// forward), `nudge` (Vector2: x right, y up), and the flags `crouch`, `raise`, `punch_left`,
-    /// `punch_right`, `trigger_left`, `trigger_right`, `grip_left`, `grip_right`.
+    /// `punch_right`, `trigger_left`, `trigger_right`, `grip_left`, `grip_right`, `reload`.
     #[func]
     fn drive_flat(&mut self, controls: VarDictionary) {
         self.source = Source::Live;
@@ -357,6 +357,7 @@ impl PlayerRig {
             nudge: vector("nudge"),
             trigger: by_hand("trigger"),
             grip: by_hand("grip"),
+            reload: flag("reload"),
         });
     }
 
@@ -559,6 +560,13 @@ impl PlayerRig {
         }
     }
 
+    /// Shows hand `side` at `at` for this frame, wherever the input has it (a reload the game does).
+    pub(crate) fn place_hand(&mut self, side: usize, at: Transform3D) {
+        if let Some(Some(hand)) = self.hands.get_mut(side) {
+            hand.set_transform(at);
+        }
+    }
+
     /// What hand `side` holds, for its glove (shown from the next tick on).
     pub(crate) fn set_hold(&mut self, side: usize, hold: Hold) {
         if let Some(glove) = self.gloves.get_mut(side).and_then(Option::as_mut) {
@@ -615,6 +623,7 @@ impl PlayerRig {
             // The left button is the right hand's trigger, as a right-handed mouse fires.
             trigger: [triggers && right_button, triggers && left_button],
             grip: [key(Key::Q), key(Key::E)],
+            reload: key(Key::R),
         }
     }
 
@@ -693,12 +702,14 @@ fn demo_snapshot(t: f32) -> InputSnapshot {
             trigger_pressed: pulled,
             grip: 0.0,
             grip_pressed: false,
+            eject: false,
         }
     };
     InputSnapshot {
         head: Transform3D::new(Basis::IDENTITY, head),
         head_tracked: true,
         hands: [hand(LEFT), hand(RIGHT)],
+        reload: false,
     }
 }
 
@@ -719,6 +730,8 @@ struct XrInput {
     trigger_click: StringName,
     grip: StringName,
     grip_click: StringName,
+    /// A on the right controller, X on the left.
+    ax_button: StringName,
     head_seen: bool,
     hands_seen: [bool; 2],
 }
@@ -739,6 +752,7 @@ impl XrInput {
             trigger_click: StringName::from("trigger_click"),
             grip: StringName::from("grip"),
             grip_click: StringName::from("grip_click"),
+            ax_button: StringName::from("ax_button"),
             head_seen: false,
             hands_seen: [false, false],
         }
@@ -769,6 +783,7 @@ impl XrInput {
             head,
             head_tracked,
             hands,
+            reload: false,
         }
     }
 
@@ -819,6 +834,7 @@ impl XrInput {
         hand.trigger_pressed = pressed(&self.trigger_click);
         hand.grip = value(&self.grip);
         hand.grip_pressed = pressed(&self.grip_click);
+        hand.eject = pressed(&self.ax_button);
         hand
     }
 }

@@ -6,8 +6,8 @@
 //! comparison.
 //!
 //! The meshes are built of primitives with distinct silhouettes, one per kind, made once and
-//! shared: a pistol and an SMG (`pistol.rs`, `smg.rs`: their own material, and parts that move), a
-//! shotgun (long double tube, wooden pump and stock), a corked bottle, an ashtray, a
+//! shared: the guns (`pistol.rs`, `smg.rs`, `shotgun.rs`: their own material, and parts that
+//! move), a corked bottle, an ashtray, a
 //! mug of coffee and a bat with a taped handle. A gun's
 //! mesh is built from its stats, so its barrel ends at the core's muzzle and its handle sits at
 //! the hand: in a prop's local frame (Godot's: x right, y up, -z forward, the origin at the prop's
@@ -16,18 +16,21 @@
 
 use game_core::fixed::Vec3;
 use game_core::prop::{Prop, PropKind, PropState, PROP_KINDS};
-use game_core::weapon::GunStats;
 use game_core::world::{World, WorldTunables};
 use godot::classes::{ArrayMesh, MeshInstance3D, Node3D, ShaderMaterial};
 use godot::prelude::*;
 
+use crate::belt::pouch_basis;
 use crate::convert::{axis_basis, frame_basis, metres, unit};
 use crate::enemy_views::ArmRig;
 use crate::gloves::held_turn;
 use crate::gunsmith::{Action, Style};
 use crate::look;
 use crate::mesh::MeshBuilder;
-use crate::{pistol, smg};
+use crate::{pistol, shotgun, smg};
+
+/// How much of its way into the handle a magazine goes a frame.
+const MAGAZINE_STEP: f32 = 0.2;
 
 /// One mesh per prop kind, by `PropKind::index`.
 fn prop_meshes(t: &WorldTunables) -> [Gd<ArrayMesh>; PROP_KINDS] {
@@ -35,12 +38,13 @@ fn prop_meshes(t: &WorldTunables) -> [Gd<ArrayMesh>; PROP_KINDS] {
         let mut b = MeshBuilder::new();
         match kind {
             PropKind::Pistol => return pistol::build(&t.guns.pistol).commit_custom(),
-            PropKind::Shotgun => shotgun(&mut b, &t.guns.shotgun),
+            PropKind::Shotgun => return shotgun::build(&t.guns.shotgun).commit_custom(),
             PropKind::Smg => return smg::build(&t.guns.smg).commit_custom(),
             PropKind::Bottle => bottle(&mut b),
             PropKind::Ashtray => ashtray(&mut b),
             PropKind::Mug => mug(&mut b),
             PropKind::Bat => bat(&mut b),
+            PropKind::Magazine => return pistol::magazine(true).commit_custom(),
         }
         b.commit()
     })
@@ -208,145 +212,15 @@ fn bat(b: &mut MeshBuilder) {
     }
 }
 
-/// A barrel along -z at height `y`, dark at its mouth (which ends the gun: the core's muzzle).
-fn barrel(b: &mut MeshBuilder, ends: (f32, f32), y: f32, radius: f32, color: Color) {
-    let t = Transform3D::new(Basis::IDENTITY, Vector3::new(0.0, y, 0.0));
-    b.tube((ends.0, ends.1 + 0.0005), (radius, radius), 12, t, color);
-    let mouth = (radius * 0.65, radius * 0.65);
-    b.tube((ends.1 + 0.002, ends.1), mouth, 10, t, look::GUN_DARK);
-}
-
-/// A trigger and the guard round it, below a frame whose underside is at `under`, from `z0` (by
-/// the grip) ahead to `z1`.
-fn trigger(b: &mut MeshBuilder, under: f32, z0: f32, z1: f32) {
-    let (low, mid) = (under - 0.03, (z0 + z1) / 2.0);
-    b.cuboid(
-        Vector3::new(-0.005, low, z1),
-        Vector3::new(0.005, low + 0.004, z0),
-        Transform3D::IDENTITY,
-        look::GUN,
-    );
-    b.cuboid(
-        Vector3::new(-0.005, low, z1 - 0.004),
-        Vector3::new(0.005, under, z1),
-        Transform3D::IDENTITY,
-        look::GUN,
-    );
-    b.block(
-        Vector3::new(0.0, under - 0.011, mid + 0.004),
-        Vector3::new(0.006, 0.022, 0.006),
-        Basis::from_axis_angle(Vector3::RIGHT, 0.25),
-        look::GUN_DARK,
-    );
-}
-
-fn shotgun(b: &mut MeshBuilder, s: &GunStats) {
-    let muzzle = local(s.muzzle, s.grip);
-    let hand = local(Vec3::ZERO, s.grip);
-    barrel(
-        b,
-        (hand.z - 0.05, muzzle.z),
-        muzzle.y,
-        0.014,
-        look::GUN_SLIDE,
-    );
-    let tube = Transform3D::new(Basis::IDENTITY, Vector3::new(0.0, muzzle.y - 0.028, 0.0));
-    b.tube(
-        (hand.z - 0.1, muzzle.z + 0.06),
-        (0.012, 0.012),
-        12,
-        tube,
-        look::GUN,
-    );
-    b.tube(
-        (muzzle.z + 0.066, muzzle.z + 0.052),
-        (0.0145, 0.0145),
-        12,
-        tube,
-        look::GUN_DARK,
-    );
-    b.block(
-        Vector3::new(0.0, muzzle.y + 0.016, muzzle.z + 0.01),
-        Vector3::new(0.004, 0.007, 0.006),
-        Basis::IDENTITY,
-        look::EDGE,
-    );
-    // The pump: wood, ribbed, round the tube.
-    let pump = muzzle.z + 0.17;
-    turned(
-        b,
-        &[
-            (pump + 0.065, 0.018),
-            (pump + 0.055, 0.022),
-            (pump - 0.055, 0.022),
-            (pump - 0.065, 0.018),
-        ],
-        12,
-        tube,
-        look::GUN_GRIP,
-    );
-    for i in 0_u8..7 {
-        let z = pump + 0.045 - 0.015 * f32::from(i);
-        b.tube((z, z - 0.006), (0.0232, 0.0232), 12, tube, look::GUN_GRIP);
-    }
-    let receiver = Vector3::new(0.0, muzzle.y - 0.015, hand.z - 0.08);
-    b.block(
-        receiver,
-        Vector3::new(0.036, 0.05, 0.15),
-        Basis::IDENTITY,
-        look::GUN,
-    );
-    b.block(
-        receiver,
-        Vector3::new(0.028, 0.06, 0.146),
-        Basis::IDENTITY,
-        look::GUN,
-    );
-    b.block(
-        receiver + Vector3::new(0.006, 0.008, -0.015),
-        Vector3::new(0.0255, 0.02, 0.06),
-        Basis::IDENTITY,
-        look::GUN_DARK,
-    );
-    trigger(b, muzzle.y - 0.044, hand.z - 0.016, hand.z - 0.064);
-    let tilt = Basis::from_axis_angle(Vector3::RIGHT, -0.35);
-    b.block(
-        hand,
-        Vector3::new(0.028, 0.085, 0.035),
-        tilt,
-        look::GUN_GRIP,
-    );
-    let drop = Basis::from_axis_angle(Vector3::RIGHT, 0.15);
-    let stock = Vector3::new(0.0, hand.y + 0.005, hand.z + 0.13);
-    b.block(
-        stock,
-        Vector3::new(0.034, 0.058, 0.23),
-        drop,
-        look::GUN_GRIP,
-    );
-    b.block(
-        stock,
-        Vector3::new(0.026, 0.066, 0.226),
-        drop,
-        look::GUN_GRIP,
-    );
-    b.block(
-        stock + drop * Vector3::new(0.0, 0.0, 0.118),
-        Vector3::new(0.035, 0.068, 0.012),
-        drop,
-        look::GUN_DARK,
-    );
-}
-
 /// How each kind lies on a surface, relative to its core pose (the centre, level, a radius above the
-/// surface): a gun on its side, its handle to the right; the rest as they are; each lowered or
+/// surface): a gun or a magazine on its side, its handle to the right; the rest as they are; each lowered or
 /// raised so its mesh, not the core's rounder shape, touches the surface.
 fn rest_poses(
     meshes: &[Gd<ArrayMesh>; PROP_KINDS],
     t: &WorldTunables,
 ) -> [Transform3D; PROP_KINDS] {
     PropKind::ALL.map(|kind| {
-        let basis = if kind.gun().is_some() {
+        let basis = if kind.gun().is_some() || kind == PropKind::Magazine {
             Basis::from_axis_angle(Vector3::BACK, std::f32::consts::FRAC_PI_2)
         } else {
             Basis::IDENTITY
@@ -368,9 +242,15 @@ pub(crate) struct PropViews {
     shown: Vec<bool>,
     /// What each view last drew (a resting prop that is unchanged is skipped).
     last: Vec<Option<Prop>>,
-    /// A pistol's or an SMG's own material, and how its parts stand in it.
+    /// A gun's own material, and how its parts stand in it.
     actions: Vec<Option<(Gd<ShaderMaterial>, Option<Action>)>>,
     action_name: StringName,
+    /// How far each gun's magazine is out (0 in, 1 gone), as last sent.
+    magazines_out: Vec<f32>,
+    magazine_out_name: StringName,
+    /// A magazine's mesh with rounds in it and without, and which each view has.
+    magazine_meshes: [Gd<ArrayMesh>; 2],
+    loaded: Vec<bool>,
 }
 
 impl PropViews {
@@ -384,16 +264,19 @@ impl PropViews {
         let mut nodes = Vec::with_capacity(world.props().len());
         let mut actions = Vec::with_capacity(world.props().len());
         let style = Style::new();
+        // Magazines are steel as the guns are, with nothing that moves: one material for all.
+        let steel = style.material();
         for (i, p) in world.props().iter().enumerate() {
             let mut node = MeshInstance3D::new_alloc();
             node.set_name(&format!("Prop{i}"));
             node.set_mesh(&meshes[p.kind.index()]);
-            let own = p
-                .kind
-                .gun()
-                .is_some_and(Action::has)
-                .then(|| style.material());
-            node.set_material_override(own.as_ref().unwrap_or(material));
+            let own = p.kind.gun().is_some().then(|| style.material());
+            let shared = if p.kind == PropKind::Magazine {
+                &steel
+            } else {
+                material
+            };
+            node.set_material_override(own.as_ref().unwrap_or(shared));
             actions.push(own.map(|m| (m, None)));
             node.set_cast_shadows_setting(
                 godot::classes::geometry_instance_3d::ShadowCastingSetting::OFF,
@@ -410,6 +293,13 @@ impl PropViews {
             last: vec![None; n],
             actions,
             action_name: StringName::from("action"),
+            magazines_out: vec![0.0; n],
+            magazine_out_name: StringName::from("magazine_out"),
+            magazine_meshes: [
+                meshes[PropKind::Magazine.index()].clone(),
+                pistol::magazine(false).commit_custom(),
+            ],
+            loaded: vec![true; n],
         }
     }
 
@@ -440,10 +330,33 @@ impl PropViews {
                     material
                         .set_shader_parameter(&self.action_name, &action.uniform().to_variant());
                 }
+                if kind.takes_magazines() {
+                    // It is gone at once (a prop falls in its place), and slides in over a few
+                    // frames.
+                    let was = self.magazines_out[i];
+                    let out = if p.gun.magazine.is_none() {
+                        1.0
+                    } else {
+                        (was - MAGAZINE_STEP).max(0.0)
+                    };
+                    #[allow(clippy::float_cmp)] // Unchanged, not near.
+                    if out != was {
+                        self.magazines_out[i] = out;
+                        material.set_shader_parameter(&self.magazine_out_name, &out.to_variant());
+                    }
+                }
             }
             let Some(node) = self.nodes.get_mut(i) else {
                 break;
             };
+            let loaded = p.gun.shots_left > 0;
+            if p.kind == PropKind::Magazine
+                && self.loaded[i] != loaded
+                && !matches!(p.state, PropState::Loaded { .. })
+            {
+                self.loaded[i] = loaded;
+                node.set_mesh(&self.magazine_meshes[usize::from(!loaded)]);
+            }
             let resting = matches!(p.state, PropState::Resting);
             if resting && self.last[i] == Some(*p) {
                 continue;
@@ -502,6 +415,9 @@ fn prop_transform(
             let e = world.enemies().get(enemy).filter(|e| e.is_active())?;
             return Some(arms.hold(e, world.now_us(), &world.tunables().enemies));
         }
+        // The pistol's own mesh has it.
+        PropState::Loaded { .. } => return None,
+        PropState::Belted { .. } => pouch_basis(world.belt(), metres(p.pos)),
         PropState::Thrown(f) | PropState::Falling(f) => {
             let spin_axis = unit(p.spin_axis);
             // Degrees turned: a presentation angle, wrapped before it is narrowed.

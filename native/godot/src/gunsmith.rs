@@ -1,10 +1,10 @@
 //! What the guns are built with: their surfaces, the parts that move, and the tools to shape them
-//! (`pistol.rs`, `smg.rs`). Each is one mesh and one draw, made at load from the gun's stats, so
+//! (`pistol.rs`, `smg.rs`, `shotgun.rs`). Each is one mesh and one draw, made at load from the gun's stats, so
 //! its barrel ends at the core's muzzle and its handle is at the hand. Outlines are in a plane of
 //! their own: x forward and y up from the bore's height at the prop's centre, in metres.
 //!
 //! **They work** ([`Action`]), all read from the core's gun state, nothing remembered: the slide
-//! (the SMG's bolt) runs with each round in **world** time, so after a shot it hangs open while
+//! (the SMG's bolt, the shotgun's barrels on their hinge) runs with each round in **world** time, so after a shot it hangs open while
 //! time is slow, and a closed one is a gun ready to fire; an empty gun's stays back. The trigger
 //! follows the finger, and the wheels step round with each round. The vertex shader moves the
 //! parts; a gun that is still sends nothing.
@@ -28,6 +28,10 @@ const STEEPEST: f32 = 0.9;
 /// How far the slide runs back (m).
 const PISTOL_TRAVEL: f32 = 0.028;
 const SMG_TRAVEL: f32 = 0.042;
+/// How far the shotgun's barrels drop (radians).
+const SHOTGUN_BREAK: f32 = 0.42;
+/// How soon after a round the slide is right back (world µs).
+const OPENS_US: i64 = 15_000;
 /// How far the trigger and the hammer turn (radians).
 const TRIGGER_TURN: f32 = 0.30;
 const HAMMER_TURN: f32 = 0.62;
@@ -169,9 +173,14 @@ pub(crate) enum Part {
     StillGlow,
     /// A winding key, about the gun's length: unwinds as rounds are fired.
     Key,
-    /// A cartridge seen in the magazine, gone once so many rounds are fired: its pivot's first
-    /// number.
-    Round,
+    /// The shotgun's barrels, which drop open on their hinge.
+    Break,
+    /// On them, and gives its own light.
+    BreakGlow,
+    /// A shell in one of them, gone once so many rounds are fired.
+    Shell(u8),
+    /// The magazine in a pistol's handle: the pivot is how far it moves to be out of it.
+    Magazine,
 }
 
 impl Part {
@@ -186,15 +195,20 @@ impl Part {
             Self::Glow => 6.0,
             Self::StillGlow => 7.0,
             Self::Key => 8.0,
-            Self::Round => 9.0,
+            Self::Break => 9.0,
+            Self::BreakGlow => 10.0,
+            Self::Shell(_) => 11.0,
+            Self::Magazine => 12.0,
         }
     }
 }
 
 const SHADER: &str = r"
 uniform sampler2DArray finishes : filter_linear_mipmap, repeat_enable;
-// How far the slide is back (m), and the trigger, the hammer and the wheels are turned (rad).
+// How far the slide is back (m; the shotgun's barrels, how far open, rad), and the trigger, the hammer and the wheels are turned (rad).
 uniform vec4 action = vec4(0.0);
+// How far the magazine is out: 0 in, 1 gone.
+uniform float magazine_out = 0.0;
 
 varying vec3 at;
 varying mediump vec3 world_normal;
@@ -211,9 +225,20 @@ void vertex() {
 	vec3 n = NORMAL;
 	vec3 along = CUSTOM0.xyz;
 	own_light = 0.0;
-	if (part > 8.5) {
-		// Into the middle of the magazine, out of sight.
-		v.x *= action.w > CUSTOM1.z - 0.01 ? 0.3 : 1.0;
+	if (part > 11.5) {
+		v = magazine_out > 0.99 ? vec3(0.0) : v + CUSTOM1.xyz * magazine_out;
+	} else if (part > 8.5) {
+		if (part > 10.5) {
+			// A spent shell: into the barrel, out of sight.
+			v.z -= action.w > CUSTOM1.x - 0.01 ? 0.07 : 0.0;
+		} else if (part > 9.5) {
+			own_light = 1.0;
+		}
+		vec3 pivot = vec3(0.0, CUSTOM1.yz);
+		vec3 axis = vec3(1.0, 0.0, 0.0);
+		v = pivot + turn(v - pivot, axis, -action.x);
+		n = turn(n, axis, -action.x);
+		along = turn(along, axis, -action.x);
 	} else if (part > 7.5) {
 		vec3 axis = vec3(0.0, 0.0, 1.0);
 		float a = action.w * 1.5;
@@ -310,18 +335,13 @@ pub(crate) struct Action {
     pub(crate) slide: f32,
     /// How far the trigger is pulled, 0 to 1.
     pub(crate) trigger: f32,
-    /// Rounds fired since it was full.
+    /// Rounds fired so far.
     pub(crate) fired: f32,
     /// How far the slide runs (m).
     travel: f32,
 }
 
 impl Action {
-    /// Whether a gun of `kind` is built here, with parts that move.
-    pub(crate) fn has(kind: GunKind) -> bool {
-        matches!(kind, GunKind::Pistol | GunKind::Smg)
-    }
-
     /// `gun` of `kind` at world time `now_us`, its trigger pulled so far (0 to 1).
     pub(crate) fn of(
         kind: GunKind,
@@ -344,16 +364,19 @@ impl Action {
         // How much of that has passed, 0 to 1.
         #[allow(clippy::cast_precision_loss)] // Under a second, in µs.
         let passed = (now_us - last_us).clamp(0, window) as f32 / window as f32;
-        let back = step(-0.06, 0.10, passed);
-        let empty = gun.shots_left == 0 && gun.burst_left == 0;
+        #[allow(clippy::cast_precision_loss)] // A few ms.
+        let opened = (now_us - last_us).clamp(0, OPENS_US) as f32 / OPENS_US as f32;
+        let back = step(-0.6, 1.0, opened);
+        // Empty, or reloaded and not drawn yet: it stays back.
+        let empty = !gun.chambered && gun.burst_left == 0;
         let slide = if empty {
             back
         } else {
             back * (1.0 - step(0.40, 1.0, passed))
         };
         // The wheels turn as the slide goes back.
-        let pulls = u16::from(stats.shots.saturating_sub(gun.shots_left));
-        let rounds = (pulls * u16::from(stats.burst)).saturating_sub(u16::from(gun.burst_left));
+        let rounds = gun.pulls.saturating_mul(stats.burst.into());
+        let rounds = rounds.saturating_sub(gun.burst_left.into());
         let fired = if rounds > 0 {
             f32::from(rounds) - 1.0 + back
         } else {
@@ -365,7 +388,8 @@ impl Action {
             fired,
             travel: match kind {
                 GunKind::Smg => SMG_TRAVEL,
-                GunKind::Pistol | GunKind::Shotgun => PISTOL_TRAVEL,
+                GunKind::Pistol => PISTOL_TRAVEL,
+                GunKind::Shotgun => SHOTGUN_BREAK,
             },
         }
     }
@@ -416,6 +440,7 @@ impl Maker {
         let (part, frame) = (self.part, self.along());
         self.part = match part {
             Part::Slide => Part::Glow,
+            Part::Break => Part::BreakGlow,
             _ => Part::StillGlow,
         };
         let t = Transform3D::new(
@@ -507,10 +532,12 @@ impl Maker {
         frame: Transform3D,
         make: impl FnOnce(&mut MeshBuilder),
     ) {
-        let pivot = match self.part {
-            Part::Round => Vector3::new(0.0, 0.0, self.pivot.0 * WHEEL_STEP),
-            _ => Vector3::new(0.0, self.bore + self.pivot.1, -self.pivot.0),
+        // Every part that has a pivot but the key turns about a line across the gun.
+        let x = match self.part {
+            Part::Shell(round) => f32::from(round) * WHEEL_STEP,
+            _ => 0.0,
         };
+        let pivot = Vector3::new(x, self.bore + self.pivot.1, -self.pivot.0);
         self.b
             .set_custom((Vector3::FORWARD, 0.0), (pivot, self.part.code()));
         let from = self.b.len();
@@ -663,7 +690,7 @@ mod tests {
     #[test]
     fn the_wheels_step_on_with_each_shot_and_never_back() {
         let mut last = 0.0;
-        for left in (0..5).rev() {
+        for left in (0..8).rev() {
             let (gun, stats) = fired(left);
             let cooldown = i64::from(stats.cooldown_us);
             for k in 0..=10 {
@@ -673,7 +700,7 @@ mod tests {
                 last = turned;
             }
         }
-        assert!((last - 5.0).abs() < 1e-6);
+        assert!((last - 8.0).abs() < 1e-6);
     }
 
     #[test]

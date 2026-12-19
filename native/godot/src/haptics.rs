@@ -26,6 +26,9 @@ pub(crate) enum PulseKind {
     Deflect,
     Punch,
     NearMiss,
+    MagazineOut,
+    MagazineIn,
+    Slide,
     Start,
     Death,
 }
@@ -42,6 +45,9 @@ impl PulseKind {
             Self::Deflect => (0.95, 0.07),
             Self::Punch => (1.0, 0.07),
             Self::NearMiss => (0.15, 0.02),
+            Self::MagazineOut => (0.35, 0.025),
+            Self::MagazineIn => (0.7, 0.04),
+            Self::Slide => (0.85, 0.05),
             Self::Start => (0.5, 0.06),
             Self::Death => (1.0, 0.25),
         }
@@ -57,12 +63,15 @@ impl PulseKind {
             Self::Deflect => "deflect",
             Self::Punch => "punch",
             Self::NearMiss => "near_miss",
+            Self::MagazineOut => "magazine_out",
+            Self::MagazineIn => "magazine_in",
+            Self::Slide => "slide",
             Self::Start => "start",
             Self::Death => "death",
         }
     }
 
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 13] = [
         Self::Grab,
         Self::Fire,
         Self::Click,
@@ -71,6 +80,9 @@ impl PulseKind {
         Self::Deflect,
         Self::Punch,
         Self::NearMiss,
+        Self::MagazineOut,
+        Self::MagazineIn,
+        Self::Slide,
         Self::Start,
         Self::Death,
     ];

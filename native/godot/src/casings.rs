@@ -118,7 +118,7 @@ fn port(kind: GunKind, s: &GunStats) -> Vector3 {
     match kind {
         GunKind::Pistol => Vector3::new(0.010, muzzle.y + 0.008, -0.012),
         GunKind::Smg => Vector3::new(0.026, muzzle.y - 0.004, (hand.z + muzzle.z) / 2.0 + 0.02),
-        GunKind::Shotgun => Vector3::new(0.024, muzzle.y - 0.007, hand.z - 0.095),
+        GunKind::Shotgun => Vector3::new(0.013, muzzle.y + 0.016, crate::shotgun::BREECH),
     }
 }
 

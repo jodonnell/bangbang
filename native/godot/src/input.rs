@@ -9,7 +9,8 @@
 //! ```text
 //! { "head": Transform3D, "head_tracked": bool,
 //!   "left":  { "transform": Transform3D, "tracked": bool, "aim": Basis,
-//!              "trigger": float, "trigger_pressed": bool, "grip": float, "grip_pressed": bool },
+//!              "trigger": float, "trigger_pressed": bool, "grip": float, "grip_pressed": bool,
+//!              "eject": bool },
 //!   "right": { ...the same } }
 //! ```
 //!
@@ -53,6 +54,8 @@ pub(crate) struct HandInput {
     /// How far the grip is squeezed, 0 to 1.
     pub(crate) grip: f32,
     pub(crate) grip_pressed: bool,
+    /// The magazine button: A on the right controller, X on the left.
+    pub(crate) eject: bool,
 }
 
 impl Default for HandInput {
@@ -65,6 +68,7 @@ impl Default for HandInput {
             trigger_pressed: false,
             grip: 0.0,
             grip_pressed: false,
+            eject: false,
         }
     }
 }
@@ -77,6 +81,9 @@ pub(crate) struct InputSnapshot {
     pub(crate) head_tracked: bool,
     /// By [`LEFT`] and [`RIGHT`].
     pub(crate) hands: [HandInput; 2],
+    /// The flat rig's reload key: the game moves the free hand through a reload
+    /// (`game_core::reloader`). Not in the dictionary.
+    pub(crate) reload: bool,
 }
 
 impl Default for InputSnapshot {
@@ -85,6 +92,7 @@ impl Default for InputSnapshot {
             head: Transform3D::IDENTITY,
             head_tracked: false,
             hands: [HandInput::default(); 2],
+            reload: false,
         }
     }
 }
@@ -134,6 +142,7 @@ impl InputSnapshot {
             head: transform(dict, "head"),
             head_tracked: flag(dict, "head_tracked").unwrap_or(true),
             hands,
+            reload: false,
         }
     }
 }
@@ -171,6 +180,7 @@ impl HandInput {
             "trigger_pressed" => self.trigger_pressed,
             "grip" => self.grip,
             "grip_pressed" => self.grip_pressed,
+            "eject" => self.eject,
         };
         if let Some(aim) = self.aim {
             dict.set("aim", aim);
@@ -191,6 +201,7 @@ impl HandInput {
             trigger_pressed: flag(dict, "trigger_pressed").unwrap_or(trigger >= PRESS_THRESHOLD),
             grip,
             grip_pressed: flag(dict, "grip_pressed").unwrap_or(grip >= PRESS_THRESHOLD),
+            eject: flag(dict, "eject").unwrap_or(false),
         }
     }
 }

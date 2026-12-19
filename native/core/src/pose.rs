@@ -61,6 +61,8 @@ pub struct FloatHand {
     pub aim: FloatPose,
     pub grip_pressed: bool,
     pub trigger_pressed: bool,
+    /// The magazine button (A on the right controller, X on the left).
+    pub eject_pressed: bool,
 }
 
 /// Metres to the nearest millimetre. Not a number gives 0; out-of-range values saturate.
@@ -176,6 +178,7 @@ pub fn tick_input(tick_us: u32, head: &FloatPose, hands: &[FloatHand; 2]) -> Tic
             fist: Some(hand_dirs(&h.grip)),
             grip: h.grip_pressed,
             trigger: h.trigger_pressed,
+            eject: h.eject_pressed,
         }
     };
     TickInput {
@@ -326,6 +329,7 @@ mod tests {
             aim: rot_y(90.0),
             grip_pressed: true,
             trigger_pressed: false,
+            eject_pressed: true,
         };
         let left = FloatHand {
             grip: FloatPose {
@@ -333,6 +337,7 @@ mod tests {
                 ..FloatPose::default()
             },
             trigger_pressed: true,
+            eject_pressed: false,
             ..FloatHand::default()
         };
         let input = tick_input(8_333, &head, &[left, right]);

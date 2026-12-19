@@ -28,6 +28,9 @@ const SOUNDS := {
 	"gun_shotgun": 0.6,
 	"gun_smg": 0.22,
 	"click": 0.06,
+	"magazine_out": 0.18,
+	"magazine_in": 0.2,
+	"slide": 0.26,
 	"throw": 0.3,
 	"tick": 0.09,
 	"ratchet": 0.5,
@@ -168,7 +171,7 @@ func _at_start() -> void:
 	for i in _world.enemy_count():
 		_check(not _world.enemy_view_info(i)["glint_shown"], "no glint (%d)" % i)
 	var sound := _world.sound_info()
-	_check(sound["warmed"] == 15 and sound["played"] == 0, "every sound played once, silently, while warming")
+	_check(sound["warmed"] == 18 and sound["played"] == 0, "every sound played once, silently, while warming")
 	_check(sound["world_voices"] == 16 and sound["player_voices"] == 6, "the voice pools")
 
 

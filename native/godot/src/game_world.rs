@@ -56,6 +56,7 @@ use game_core::enemy::EnemyState;
 use game_core::frame_stream::phase_code;
 use game_core::level::LevelDesc;
 use game_core::prop::{Hand, PropState};
+use game_core::reloader::Reloader;
 use game_core::stress::Stress;
 use game_core::world::{Event, Phase, World};
 use godot::classes::{
@@ -64,6 +65,7 @@ use godot::classes::{
 use godot::prelude::*;
 
 use crate::audio::{Audio, Sound, TICK_WORLD_US};
+use crate::belt::BeltView;
 use crate::bullet_field::BulletField;
 use crate::burst::{fx_seconds, Bursts, BURSTS, FX_TIME};
 use crate::casings::Casings;
@@ -98,7 +100,7 @@ const COST_BUCKET_US: u32 = 5;
 const COST_BUCKETS: usize = 200;
 
 /// Event kinds, for counting (`event_count`).
-const EVENT_NAMES: [&str; 29] = [
+const EVENT_NAMES: [&str; 33] = [
     "TurretFired",
     "BulletRefused",
     "BulletHitWall",
@@ -128,6 +130,10 @@ const EVENT_NAMES: [&str; 29] = [
     "PlayerKilled",
     "WaveCleared",
     "BulletDeflected",
+    "MagazineDropped",
+    "MagazineInserted",
+    "SlideTaken",
+    "SlideDrawn",
 ];
 /// `LevelWon` is counted apart (the array above is full).
 const WON_NAME: &str = "LevelWon";
@@ -163,6 +169,10 @@ fn event_index(e: &Event) -> usize {
         Event::PlayerKilled { .. } => 26,
         Event::WaveCleared { .. } => 27,
         Event::BulletDeflected { .. } => 28,
+        Event::MagazineDropped { .. } => 29,
+        Event::MagazineInserted { .. } => 30,
+        Event::SlideTaken { .. } => 31,
+        Event::SlideDrawn { .. } => 32,
         Event::LevelWon => EVENT_NAMES.len(),
     }
 }
@@ -192,6 +202,7 @@ struct Views {
     room_material: Gd<ShaderMaterial>,
     bullets: BulletField,
     props: PropViews,
+    belt: BeltView,
     enemies: EnemyViews,
     /// How enemies hold their arms (and guns).
     arms: ArmRig,
@@ -290,6 +301,8 @@ pub(crate) struct GameWorld {
     /// What each glove was last told its hand holds.
     holds: [Hold; 2],
     bot: Option<Bot>,
+    /// A reload the flat rig's key started, moving the free hand.
+    reloader: Option<Reloader>,
     /// The stress schedule, when the world is the stress level.
     stress: Option<Stress>,
     haptics: Haptics,
@@ -324,6 +337,7 @@ impl INode3D for GameWorld {
             gauge: None,
             holds: [Hold::Nothing; 2],
             bot: None,
+            reloader: None,
             stress: None,
             haptics: Haptics::new(),
             shown_phase: None,
@@ -438,6 +452,22 @@ impl GameWorld {
         )
     }
 
+    /// Reloads the pistol the player holds: the free hand does it, from the next tick on
+    /// (`game_core::reloader`; the flat rig's reload key). Nothing without a pistol to reload and a
+    /// magazine to do it with, or with a reload under way.
+    #[func]
+    fn reload(&mut self) {
+        if self.reloader.is_none() {
+            self.reloader = self.world.as_ref().and_then(Reloader::start);
+        }
+    }
+
+    /// Whether the game is moving the player's free hand through a reload.
+    #[func]
+    fn reloading(&self) -> bool {
+        self.reloader.is_some()
+    }
+
     /// World steps run so far.
     #[func]
     fn step_count(&self) -> i64 {
@@ -526,7 +556,7 @@ impl GameWorld {
     }
 
     /// Prop `i`: {kind, state ("resting", "held_left", "held_right", "thrown", "falling",
-    /// "carried"), position (m), shots_left}. Allocates: for tests.
+    /// "carried", "loaded", "belted"), position (m), shots_left, ready (a gun with a round up)}. Allocates: for tests.
     #[func]
     fn prop_info(&self, i: i64) -> VarDictionary {
         let Some(p) = usize::try_from(i)
@@ -546,12 +576,15 @@ impl GameWorld {
             PropState::Thrown(_) => "thrown",
             PropState::Falling(_) => "falling",
             PropState::Carried { .. } => "carried",
+            PropState::Loaded { .. } => "loaded",
+            PropState::Belted { .. } => "belted",
         };
         vdict! {
             "kind" => format!("{:?}", p.kind).to_lowercase(),
             "state" => state,
             "position" => metres(p.pos),
             "shots_left" => i64::from(p.gun.shots_left),
+            "ready" => p.gun.chambered,
         }
     }
 
@@ -566,6 +599,12 @@ impl GameWorld {
             Some(a) => vdict! { "slide" => a.slide, "trigger" => a.trigger, "fired" => a.fired },
             None => VarDictionary::new(),
         }
+    }
+
+    /// The belt's node.
+    #[func]
+    fn belt_view(&self) -> Option<Gd<MeshInstance3D>> {
+        self.views.as_ref().map(|v| v.belt.node())
     }
 
     /// How many enemies the level has.
@@ -916,6 +955,7 @@ impl GameWorld {
         self.attach_flash();
         self.fx_us = world.now_us();
         self.world = Some(world);
+        self.reloader = None;
         self.warm_left = WARM_FRAMES;
         self.shown_phase = None;
         self.haptics.reset();
@@ -958,6 +998,7 @@ impl GameWorld {
         let mut sound_root = group("Sounds");
         let feel = self.feel;
         let props = PropViews::new(world, &mut prop_root, &lit);
+        let belt = BeltView::new(world, &mut prop_root, &lit);
         let enemies = EnemyViews::new(world, &mut enemy_root, &turning, &glow, &feel);
         let flashes = Flashes::new(&mut flash_root, &glow);
         let bursts = Bursts::new(world, &mut burst_root, &feel);
@@ -981,6 +1022,7 @@ impl GameWorld {
             room_material,
             bullets,
             props,
+            belt,
             arms: enemies.rig(),
             enemies,
             flashes,
@@ -1038,16 +1080,29 @@ impl GameWorld {
             return;
         }
         let started = Instant::now();
+        if snapshot.reload {
+            self.reload();
+        }
         let Some(world) = self.world.as_mut() else {
             return;
         };
+        let mut reaching = None;
         let input = match (self.stress.as_ref(), self.bot.as_mut()) {
             (Some(stress), _) => stress.input(tick_us),
             (None, Some(bot)) => game_core::world::TickInput {
                 tick_us,
                 ..bot.input(world)
             },
-            (None, None) => snapshot_input(snapshot, tick_us),
+            (None, None) => {
+                let mut input = snapshot_input(snapshot, tick_us);
+                if let Some(reloader) = self.reloader.as_mut() {
+                    reaching = reloader.drive(world, &mut input);
+                    if reaching.is_none() {
+                        self.reloader = None;
+                    }
+                }
+                input
+            }
         };
         // How far the triggers look pulled: the player's as they are, a scripted one's all the way.
         self.triggers = if self.stress.is_some() || self.bot.is_some() {
@@ -1096,6 +1151,18 @@ impl GameWorld {
             self.show_scripted();
         }
         self.show_holds();
+        if let Some((hand, at)) = reaching {
+            self.show_reaching(hand, metres(at));
+        }
+    }
+
+    /// Shows the hand a reload moves where it is, turned as the one with the pistol.
+    fn show_reaching(&mut self, hand: Hand, at: Vector3) {
+        if let (Some(world), Some(rig)) = (self.world.as_ref(), self.rig.as_mut()) {
+            let turned = frame_basis(&world.hand(hand.other()).frame);
+            rig.bind_mut()
+                .place_hand(hand.index(), Transform3D::new(turned, at));
+        }
     }
 
     /// A frame of `frame_us` with the ticks held (the XR session has no focus). The world doesn't
@@ -1156,6 +1223,19 @@ impl GameWorld {
                 Event::GunClicked { hand, .. } => {
                     h.want(hand.index(), PulseKind::Click);
                     views.audio.play(Sound::Click, hand_at(hand));
+                }
+                Event::MagazineDropped { hand, .. } => {
+                    h.want(hand.index(), PulseKind::MagazineOut);
+                    views.audio.play(Sound::MagazineOut, hand_at(hand));
+                }
+                Event::MagazineInserted { hand, .. } => {
+                    h.want_both(PulseKind::MagazineIn);
+                    views.audio.play(Sound::MagazineIn, hand_at(hand));
+                }
+                Event::SlideTaken { hand, .. } => h.want(hand.index(), PulseKind::Grab),
+                Event::SlideDrawn { hand, .. } => {
+                    h.want_both(PulseKind::Slide);
+                    views.audio.play(Sound::Slide, hand_at(hand));
                 }
                 Event::Threw { hand, .. } => {
                     h.want(hand.index(), PulseKind::Throw);
@@ -1259,6 +1339,7 @@ impl GameWorld {
             }
         }
         views.props.sync(world, &views.arms, self.triggers);
+        views.belt.sync(world);
         views.enemies.sync(world);
         views.bursts.tick(self.fx_us);
         views.casings.tick(self.fx_us);
@@ -1302,11 +1383,14 @@ impl GameWorld {
             return;
         };
         for hand in [Hand::Left, Hand::Right] {
-            let hold = world
-                .hand(hand)
-                .held
-                .and_then(|prop| world.props().get(prop))
-                .map_or(Hold::Nothing, |p| Hold::of(p.kind));
+            let state = world.hand(hand);
+            let free = if state.slide.is_some() {
+                Hold::Slide
+            } else {
+                Hold::Nothing
+            };
+            let held = state.held.and_then(|prop| world.props().get(prop));
+            let hold = held.map_or(free, |p| Hold::of(p.kind));
             let shown = &mut self.holds[hand.index()];
             if *shown != hold {
                 *shown = hold;
@@ -1353,6 +1437,7 @@ impl GameWorld {
         };
         let at = on.then_some(at);
         views.props.warm(at);
+        views.belt.warm(at);
         views.enemies.warm(at);
         views.flashes.warm(at);
         views.bursts.warm(at, fx);

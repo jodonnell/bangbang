@@ -19,7 +19,7 @@ use crate::weapon::{Gun, GunKind};
 /// The most props a level can hold, guns included.
 pub const MAX_PROPS: usize = 32;
 /// How many kinds of prop there are.
-pub const PROP_KINDS: usize = 7;
+pub const PROP_KINDS: usize = 8;
 /// Hand samples kept to measure hand velocity: 24 ticks covers 192 ms at 120 Hz, enough for a
 /// throw's lookback and window together.
 const TRACK: usize = 24;
@@ -34,6 +34,8 @@ pub enum PropKind {
     Ashtray,
     Mug,
     Bat,
+    /// A pistol's magazine (`reload`); its gun state's `shots_left` is the rounds in it.
+    Magazine,
 }
 
 impl PropKind {
@@ -45,6 +47,7 @@ impl PropKind {
         Self::Ashtray,
         Self::Mug,
         Self::Bat,
+        Self::Magazine,
     ];
 
     /// The gun this is, if it is one.
@@ -54,7 +57,7 @@ impl PropKind {
             Self::Pistol => Some(GunKind::Pistol),
             Self::Shotgun => Some(GunKind::Shotgun),
             Self::Smg => Some(GunKind::Smg),
-            Self::Bottle | Self::Ashtray | Self::Mug | Self::Bat => None,
+            Self::Bottle | Self::Ashtray | Self::Mug | Self::Bat | Self::Magazine => None,
         }
     }
 
@@ -75,6 +78,7 @@ impl PropKind {
             Self::Ashtray => 4,
             Self::Mug => 5,
             Self::Bat => 6,
+            Self::Magazine => 7,
         }
     }
 }
@@ -94,6 +98,14 @@ impl Hand {
         match self {
             Self::Left => 0,
             Self::Right => 1,
+        }
+    }
+
+    #[must_use]
+    pub fn other(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
         }
     }
 }
@@ -183,6 +195,7 @@ impl Default for PropTunables {
                 shape(60, 0),   // Ashtray.
                 shape(50, 0),   // Mug.
                 shape(35, 380), // Bat.
+                shape(16, 40),  // Magazine.
             ],
             reach_mm: 100,
             fist_radius_mm: 50,
@@ -261,6 +274,10 @@ pub enum PropState {
     /// An enemy's gun, in the enemy slot's hand: it follows the enemy, and nobody can take it
     /// until the enemy drops it.
     Carried { enemy: usize },
+    /// A magazine in the pistol that is prop `gun`.
+    Loaded { gun: usize },
+    /// A magazine on the player's belt.
+    Belted { slot: usize },
 }
 
 /// One prop.
@@ -329,7 +346,7 @@ impl Prop {
     pub fn is_free(&self) -> bool {
         !matches!(
             self.state,
-            PropState::Held { .. } | PropState::Carried { .. }
+            PropState::Held { .. } | PropState::Carried { .. } | PropState::Loaded { .. }
         )
     }
 
@@ -339,7 +356,11 @@ impl Prop {
         match self.state {
             PropState::Thrown(f) => Some((f, true)),
             PropState::Falling(f) => Some((f, false)),
-            PropState::Resting | PropState::Held { .. } | PropState::Carried { .. } => None,
+            PropState::Resting
+            | PropState::Held { .. }
+            | PropState::Carried { .. }
+            | PropState::Loaded { .. }
+            | PropState::Belted { .. } => None,
         }
     }
 }

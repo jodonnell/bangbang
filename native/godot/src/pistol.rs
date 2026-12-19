@@ -190,16 +190,130 @@ fn barrel(m: &mut Maker, mouth: f32) {
     });
 }
 
-/// The frame: the rails under the slide, the handle's core and the tang over the hand, one piece,
-/// and the guard round the trigger.
+/// A point of a handle held at `hand` as the pistol's is: `out` ahead of its middle, `up` along it,
+/// its corner cut back by `cut`.
+pub(crate) fn grip(hand: (f32, f32), out: f32, up: f32, cut: f32) -> (f32, f32, f32) {
+    let (s, c) = LEAN.sin_cos();
+    (hand.0 - up * s + out * c, hand.1 + up * c + out * s, cut)
+}
+
+/// How far down a magazine shows as it goes in (m).
+const MAGAZINE_TRAVEL: f32 = 0.075;
+/// How far up the handle a magazine's middle is when it is in (m): `game_core::reload` has its top
+/// half a magazine above that.
+const MAGAZINE_MIDDLE: f32 = -0.009;
+
+/// A magazine: a steel box with a brass floor, where `place` puts a point so far ahead of its
+/// middle line and so far up the handle.
+fn magazine_body(m: &mut Maker, place: &impl Fn(f32, f32, f32) -> (f32, f32, f32)) {
+    m.plate(
+        &[
+            place(-0.0130, -0.0600, 0.0),
+            place(0.0130, -0.0600, 0.0),
+            place(0.0130, 0.0360, 0.0030),
+            place(0.0090, 0.0410, 0.0010),
+            place(-0.0130, 0.0410, 0.0020),
+        ],
+        (0.0094, -0.0094),
+        0.0014,
+        look::GUN_SLIDE,
+    );
+    m.plate(
+        &[
+            place(-0.0195, -0.0640, 0.0010),
+            place(0.0200, -0.0640, 0.0015),
+            place(0.0200, -0.0592, 0.0005),
+            place(-0.0195, -0.0592, 0.0005),
+        ],
+        (0.0122, -0.0122),
+        0.0010,
+        look::BRASS,
+    );
+}
+
+/// A magazine by itself, as a prop: its top to -z, its front down (-y); with a round showing at its
+/// top if it is `loaded`.
+pub(crate) fn magazine(loaded: bool) -> MeshBuilder {
+    let mut m = Maker::new(0.0);
+    magazine_body(&mut m, &|out, up, cut| (up - MAGAZINE_MIDDLE, -out, cut));
+    // A pressed rib along each side.
+    for (from, to) in [(0.0095, 0.0093), (-0.0093, -0.0095)] {
+        m.plate(
+            &[
+                (-0.0380, -0.0025, 0.0012),
+                (0.0330, -0.0025, 0.0012),
+                (0.0330, 0.0025, 0.0012),
+                (-0.0380, 0.0025, 0.0012),
+            ],
+            (from + 0.0004, to - 0.0004),
+            0.0002,
+            look::GUN_DARK,
+        );
+    }
+    if loaded {
+        let frame = m.along();
+        let lies = Transform3D::new(
+            Basis::from_cols(Vector3::RIGHT, Vector3::FORWARD, Vector3::UP),
+            Vector3::new(0.0, 0.0, -0.0505),
+        );
+        m.add(Finish::Steel, frame, |b| {
+            let case = [(0.0120, 0.0), (0.0120, 0.0046), (-0.0030, 0.0046)];
+            b.lathe(&case, 12, lies, look::BRASS);
+            let nose = [
+                (-0.0030, 0.0044),
+                (-0.0070, 0.0038),
+                (-0.0100, 0.0022),
+                (-0.0112, 0.0),
+            ];
+            b.lathe(&nose, 12, lies, look::COPPER);
+        });
+    }
+    m.b
+}
+
+/// The trigger and the guard round it, moved `by` from where the pistol has them.
+pub(crate) fn guard_and_trigger(m: &mut Maker, by: (f32, f32)) {
+    let moved = |(x, y, cut): (f32, f32, f32)| (x + by.0, y + by.1, cut);
+    m.part(Part::Still, (0.0, 0.0));
+    // The guard: a band bent round the finger's place, squared off in front.
+    let guard = [
+        (-0.0200, -0.0270, 0.0),
+        (-0.0200, -0.0420, 0.0060),
+        (-0.0120, -0.0600, 0.0080),
+        (0.0250, -0.0600, 0.0080),
+        (0.0300, -0.0270, 0.0),
+        (0.0262, -0.0270, 0.0),
+        (0.0218, -0.0568, 0.0060),
+        (-0.0105, -0.0568, 0.0070),
+        (-0.0168, -0.0410, 0.0050),
+        (-0.0168, -0.0270, 0.0),
+    ];
+    m.plate(&guard.map(moved), (0.0046, -0.0046), 0.0010, look::GUN_BLUE);
+    m.part(
+        Part::Trigger,
+        (TRIGGER_PIVOT.0 + by.0, TRIGGER_PIVOT.1 + by.1),
+    );
+    m.plate(
+        &[
+            (-0.0030, -0.0235, 0.0010),
+            (-0.0040, -0.0400, 0.0060),
+            (0.0010, -0.0510, 0.0010),
+            (0.0040, -0.0515, 0.0012),
+            (0.0005, -0.0400, 0.0070),
+            (0.0060, -0.0235, 0.0010),
+        ]
+        .map(moved),
+        (0.0034, -0.0034),
+        0.0010,
+        look::BRASS,
+    );
+}
+
+/// The frame: the rails under the slide, the handle's core and the tang over the hand, one piece.
 fn frame(m: &mut Maker, hand: (f32, f32), front: f32) {
     m.part(Part::Still, (0.0, 0.0));
     let f = -front;
-    // A point of the handle: `out` ahead of its middle, `up` along it.
-    let grip = |out: f32, up: f32, cut: f32| {
-        let (s, c) = LEAN.sin_cos();
-        (hand.0 - up * s + out * c, hand.1 + up * c + out * s, cut)
-    };
+    let grip = |out: f32, up: f32, cut: f32| grip(hand, out, up, cut);
     let outline = [
         grip(-0.0180, -0.0590, 0.0020),
         grip(0.0180, -0.0590, 0.0020),
@@ -218,32 +332,25 @@ fn frame(m: &mut Maker, hand: (f32, f32), front: f32) {
         grip(-0.0195, -0.0200, 0.0150),
     ];
     m.plate(&outline, (0.0113, -0.0113), 0.0024, look::GUN_BLUE);
-    // The guard: a band bent round the finger's place, squared off in front.
-    let guard = [
-        (-0.0200, -0.0270, 0.0),
-        (-0.0200, -0.0420, 0.0060),
-        (-0.0120, -0.0600, 0.0080),
-        (0.0250, -0.0600, 0.0080),
-        (0.0300, -0.0270, 0.0),
-        (0.0262, -0.0270, 0.0),
-        (0.0218, -0.0568, 0.0060),
-        (-0.0105, -0.0568, 0.0070),
-        (-0.0168, -0.0410, 0.0050),
-        (-0.0168, -0.0270, 0.0),
-    ];
-    m.plate(&guard, (0.0046, -0.0046), 0.0010, look::GUN_BLUE);
-    // The magazine's brass floor.
+    // The mouth of the handle, dark, and the magazine that closes it.
     m.plate(
         &[
-            grip(-0.0195, -0.0640, 0.0010),
-            grip(0.0200, -0.0640, 0.0015),
-            grip(0.0200, -0.0592, 0.0005),
-            grip(-0.0195, -0.0592, 0.0005),
+            grip(-0.0150, -0.0592, 0.0),
+            grip(0.0150, -0.0592, 0.0),
+            grip(0.0150, -0.0580, 0.0),
+            grip(-0.0150, -0.0580, 0.0),
         ],
-        (0.0122, -0.0122),
-        0.0010,
-        look::BRASS,
+        (0.0090, -0.0090),
+        0.0,
+        look::BORE,
     );
+    let (s, c) = LEAN.sin_cos();
+    m.part(
+        Part::Magazine,
+        (s * MAGAZINE_TRAVEL, -c * MAGAZINE_TRAVEL - m.bore),
+    );
+    magazine_body(m, &grip);
+    m.part(Part::Still, (0.0, 0.0));
     // The catch that holds the slide back, the safety, and the pins, on the left.
     m.plate(
         &[
@@ -294,20 +401,7 @@ fn wheels(m: &mut Maker) {
 }
 
 fn trigger_and_hammer(m: &mut Maker) {
-    m.part(Part::Trigger, TRIGGER_PIVOT);
-    m.plate(
-        &[
-            (-0.0030, -0.0235, 0.0010),
-            (-0.0040, -0.0400, 0.0060),
-            (0.0010, -0.0510, 0.0010),
-            (0.0040, -0.0515, 0.0012),
-            (0.0005, -0.0400, 0.0070),
-            (0.0060, -0.0235, 0.0010),
-        ],
-        (0.0034, -0.0034),
-        0.0010,
-        look::BRASS,
-    );
+    guard_and_trigger(m, (0.0, 0.0));
     m.part(Part::Hammer, HAMMER_PIVOT);
     m.plate(
         &[
@@ -326,7 +420,7 @@ fn trigger_and_hammer(m: &mut Maker) {
 }
 
 /// The walnut panels, each with two brass screws and a medallion.
-fn handle(m: &mut Maker, hand: (f32, f32)) {
+pub(crate) fn panels(m: &mut Maker, hand: (f32, f32)) {
     m.part(Part::Still, (0.0, 0.0));
     let lean = Basis::from_axis_angle(Vector3::RIGHT, LEAN);
     let middle = Vector3::new(0.0, m.bore + hand.1, -hand.0);
@@ -377,7 +471,7 @@ pub(crate) fn build(s: &GunStats) -> MeshBuilder {
     let hand = (-at.z, at.y - muzzle.y - 0.006);
     let front = muzzle.z + 0.0055;
     frame(&mut m, hand, front);
-    handle(&mut m, hand);
+    panels(&mut m, hand);
     wheels(&mut m);
     trigger_and_hammer(&mut m);
     barrel(&mut m, muzzle.z);
@@ -395,11 +489,29 @@ pub(crate) fn build(s: &GunStats) -> MeshBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use game_core::reload::{MAGAZINE_TOP_MM, WELL, WELL_UP};
     use game_core::weapon::WeaponTunables;
+
+    #[test]
+    fn the_core_knows_where_the_handles_mouth_is() {
+        // In the hand's frame: the core's well against the outline's.
+        let (out, up, _) = grip((0.0, -0.006), 0.0, -0.0592, 0.0);
+        let well = crate::convert::metres(WELL);
+        assert!((well.y - up).abs() < 0.003 && (well.z - out).abs() < 0.003);
+        let (s, c) = LEAN.sin_cos();
+        let along = crate::convert::unit(WELL_UP);
+        assert!((along.y - c).abs() < 0.01 && (along.z + s).abs() < 0.01);
+        // And a magazine's top is where the core has it.
+        let top = 0.0410 - MAGAZINE_MIDDLE;
+        #[allow(clippy::cast_precision_loss)]
+        let core = MAGAZINE_TOP_MM as f32 / 1_000.0;
+        assert!((top - core).abs() < 0.008);
+    }
 
     #[test]
     fn the_mesh_is_small_enough_for_a_headset() {
         let triangles = build(&WeaponTunables::default().pistol).len() / 3;
         assert!(triangles < 8_000, "{triangles} triangles");
+        assert!(magazine(true).len() / 3 < 600);
     }
 }

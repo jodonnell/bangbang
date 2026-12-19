@@ -1,6 +1,7 @@
 //! game_core as a GDExtension: the node classes. Game rules stay in the core.
 
 mod audio;
+mod belt;
 mod bullet_field;
 mod burst;
 mod casings;
@@ -25,6 +26,7 @@ mod prop_views;
 mod recorder;
 mod room;
 mod scenery;
+mod shotgun;
 mod smg;
 mod surfaces;
 mod tunables;

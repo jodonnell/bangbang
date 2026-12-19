@@ -64,13 +64,14 @@ func _tunables() -> void:
 	_check(tunables.is_core_default(), "the tunables resource holds the core's defaults")
 	var fresh := GameTunables.new()
 	_check(fresh.is_core_default(), "a new resource holds the core's defaults")
-	_check(fresh.time_min_scale == 30000 and fresh.pistol_shots == 5, "spot checks: min scale, pistol rounds")
+	_check(fresh.time_min_scale == 30000 and fresh.pistol_shots == 8, "spot checks: min scale, pistol rounds")
 	_check(fresh.pistol_muzzle_mm == Vector3i(0, 60, 160), "spot check: the pistol's muzzle")
 	_check(fresh.enemy_telegraph_us == 700000 and fresh.flow_start_radius_mm == 100, "spot checks: telegraph, start")
 	var base := fresh.core_hash()
 	var names := GameTunables.core_property_names()
-	# WorldTunables' leaves: time 11, world and body 10, props 33, guns 3 x 9, enemies 21, flow 3.
-	_check(names.size() == 105, "every core field has a property (%d)" % names.size())
+	# WorldTunables' leaves: time 11, world and body 10, props 35, guns 3 x 9, enemies 22,
+	# reload 6, flow 3.
+	_check(names.size() == 114, "every core field has a property (%d)" % names.size())
 	var hashes := {}
 	var reaching := 0
 	for name: String in names:
@@ -336,7 +337,9 @@ func _grab_fire_and_kill() -> void:
 	await _frames(1)
 	var action := _world.prop_action(pistol)
 	_check(action["slide"] == 0.0 and action["trigger"] == 0.0, "a ready pistol is closed (%s)" % action)
-	_check(_world.prop_action(pistol + 1).is_empty(), "a shotgun has no such parts")
+	for i in _world.prop_count():
+		var gun: bool = _world.prop_info(i)["kind"] in ["pistol", "shotgun", "smg"]
+		_check(_world.prop_action(i).is_empty() != gun, "only guns have parts that move (prop %d)" % i)
 	_check(_drawn_bullets() == 0, "no bullet drawn before the shot")
 	_pose(AIM_HAND, Basis.IDENTITY, true, true, _waving(), false)
 	await _frames(1)
@@ -611,10 +614,10 @@ func _bot_playthrough() -> void:
 	for i in _world.prop_count():
 		var p: Vector3 = _world.prop_info(i)["position"]
 		var off := _world.prop_view(i).position - p
-		if Vector2(off.x, off.z).length() < 0.002:
-			placed += 1
 		if _world.prop_info(i)["state"] != "resting":
 			continue
+		if Vector2(off.x, off.z).length() < 0.002:
+			placed += 1
 		# Drawn lying on the table's top (0.75 m): not through it, not over it.
 		var view := _world.prop_view(i)
 		var box := view.transform * view.mesh.get_aabb()

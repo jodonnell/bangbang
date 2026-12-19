@@ -86,7 +86,6 @@ pub(crate) const ENEMY_BULLET: [Color; 3] = [
     Color::from_rgb(0.95, 0.22, 0.02),
 ];
 
-pub(crate) const GUN: Color = glossy(0.42, 0.48, 0.58, 0.6);
 pub(crate) const GUN_SLIDE: Color = glossy(0.72, 0.78, 0.86, 0.8);
 pub(crate) const BOTTLE: Color = glossy(0.10, 0.50, 0.22, 0.9);
 pub(crate) const MUG: Color = glossy(0.80, 0.74, 0.62, 0.4);
@@ -94,7 +93,6 @@ pub(crate) const ASHTRAY: Color = glossy(0.36, 0.38, 0.44, 0.7);
 pub(crate) const BAT: Color = glossy(0.70, 0.46, 0.22, 0.3);
 
 pub(crate) const BAT_GRIP: Color = Color::from_rgb(0.10, 0.06, 0.05);
-pub(crate) const GUN_GRIP: Color = glossy(0.22, 0.10, 0.045, 0.3);
 pub(crate) const GUN_DARK: Color = glossy(0.10, 0.11, 0.14, 0.5);
 /// The pistol's frame, its handle, the inside of its barrel, its wheels' bearings, and the lit dots on
 /// its sights (the cyan of the player's own bullets).

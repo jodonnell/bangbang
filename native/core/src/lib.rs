@@ -43,6 +43,8 @@ pub mod json;
 pub mod level;
 pub mod pose;
 pub mod prop;
+pub mod reload;
+pub mod reloader;
 pub mod shape;
 pub mod soak;
 pub mod stress;

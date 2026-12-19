@@ -147,6 +147,8 @@ tunables! {
         props_mug_half_length_mm: i64 = (props.shapes[5].half_length_mm);
         props_bat_radius_mm: i64 = (props.shapes[6].radius_mm);
         props_bat_half_length_mm: i64 = (props.shapes[6].half_length_mm);
+        props_magazine_radius_mm: i64 = (props.shapes[7].radius_mm);
+        props_magazine_half_length_mm: i64 = (props.shapes[7].half_length_mm);
         props_reach_mm: i64 = (props.reach_mm);
         props_fist_radius_mm: i64 = (props.fist_radius_mm);
         props_throw_window_us: i64 = (props.throw_window_us);
@@ -222,6 +224,15 @@ tunables! {
         enemy_drop_flight_us: i64 = (enemies.drop_flight_us);
         enemy_drop_ahead_mm: i64 = (enemies.drop_ahead_mm);
         enemy_drop_below_eyes_mm: i64 = (enemies.drop_below_eyes_mm);
+        enemy_pistol_shots: i64 = (enemies.pistol_shots);
+    }
+    "Reload" {
+        reload_belt_magazines: i64 = (reload.belt_magazines);
+        reload_belt_below_mm: i64 = (reload.belt_below_mm);
+        reload_insert_reach_mm: i64 = (reload.insert_reach_mm);
+        reload_slide_reach_mm: i64 = (reload.slide_reach_mm);
+        reload_slide_pull_mm: i64 = (reload.slide_pull_mm);
+        reload_eject_speed_mm_s: i64 = (reload.eject_speed_mm_s);
     }
     "Flow" {
         flow_first_wave_delay_us: i64 = (flow.first_wave_delay_us);

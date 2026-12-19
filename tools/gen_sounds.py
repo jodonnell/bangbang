@@ -10,6 +10,8 @@ distinct characters, to be replaced or tuned by ear in the headset:
 
 - gun_pistol, gun_shotgun, gun_smg: a noise crack, a low thump and a short metal ring, the shotgun
   longest and lowest, the SMG shortest.
+- magazine_out: a catch and a box sliding out. magazine_in: a slap and a click. slide: steel running
+  back, then home.
 - click: an empty gun's dry tick. throw: a whoosh (band-swept noise).
 - deflect: a bat sending a bullet back: a hard wooden knock with a short bright ring.
 - tick: a soft wooden clock tick. The game plays one every half second of world time.
@@ -109,6 +111,43 @@ def click(seed):
         tick = math.sin(2 * math.pi * 2400 * t) * math.exp(-t * 180)
         out.append(tick + 0.3 * rng.noise() * math.exp(-t * 300))
     return normalize(highpass(out, 600), 0.6)
+
+
+def scrape(out, rng, start, seconds, low, high, level):
+    """A band of noise from `start` for `seconds`: steel along steel."""
+    noise = lowpass(highpass([rng.noise() for _ in range(frames(seconds))], low), high)
+    for i, s in enumerate(noise):
+        out[frames(start) + i] += level * s * math.sin(math.pi * i / len(noise))
+
+
+def magazine_out(seed):
+    out = [0.0] * frames(0.18)
+    strike(out, 0.0, 1900, 0.8, 120, COG)
+    scrape(out, Rng(seed), 0.015, 0.11, 900, 4500, 1.6)
+    strike(out, 0.10, 700, 0.35, 60, COG)
+    fade_out(out)
+    return normalize(out, 0.5)
+
+
+def magazine_in(seed):
+    out = [0.0] * frames(0.2)
+    scrape(out, Rng(seed), 0.0, 0.06, 900, 4500, 1.2)
+    strike(out, 0.05, 480, 1.0, 55, COG)
+    strike(out, 0.065, 2100, 0.7, 110, COG)
+    fade_out(out)
+    return normalize(out, 0.65)
+
+
+def slide(seed):
+    rng = Rng(seed)
+    out = [0.0] * frames(0.26)
+    scrape(out, rng, 0.0, 0.07, 1200, 6000, 1.8)
+    strike(out, 0.055, 1300, 0.6, 80, COG)
+    scrape(out, rng, 0.075, 0.05, 1200, 6000, 1.6)
+    strike(out, 0.12, 850, 1.0, 45, COG)
+    strike(out, 0.125, 2300, 0.6, 70, COG)
+    fade_out(out)
+    return normalize(out, 0.7)
 
 
 def throw(seed):
@@ -277,6 +316,9 @@ SOUNDS = {
     "gun_shotgun": lambda: gunshot(12, 0.6, 3000, 90, 0.25),
     "gun_smg": lambda: gunshot(13, 0.22, 6500, 180, 0.08),
     "click": lambda: click(14),
+    "magazine_out": lambda: magazine_out(19),
+    "magazine_in": lambda: magazine_in(20),
+    "slide": lambda: slide(21),
     "throw": lambda: throw(15),
     "deflect": lambda: deflect(18),
     "tick": tick,

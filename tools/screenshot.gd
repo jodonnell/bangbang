@@ -1,7 +1,7 @@
 extends SceneTree
 ## Renders the main scene in a window and saves shots to build/screens/ (`make screenshots`), for
 ## checking the look without playing: the room from the player's spot, the hands (open, closed,
-## holding things), the pistol and the SMG close up and the stress level's enemies. Needs a display, so it is not part of
+## holding things), the guns close up and the stress level's enemies. Needs a display, so it is not part of
 ## `make validate`.
 
 const OUT_DIR := "res://build/screens"
@@ -30,10 +30,13 @@ func _initialize() -> void:
 		await _hold(i, close, left, right)
 	_close()
 	await _open()
-	await _gun(0, "pistol", close, left, right)
+	await _reload(right)
 	_close()
 	await _open()
-	await _gun(_prop("smg"), "smg", close, left, right)
+	for kind: String in ["pistol", "smg", "shotgun"]:
+		await _gun(_prop(kind), kind, close, left, right)
+		_close()
+		await _open()
 	_close()
 	await _open()
 	_game.world().set_stress(true)
@@ -85,6 +88,34 @@ func _hold(i: int, head: Transform3D, left: Vector3, right: Vector3) -> void:
 	await _frames(4)
 
 
+## The belt, looking down at it, and a reload with the pistol fired empty, every few ticks.
+func _reload(right: Vector3) -> void:
+	var down := Transform3D(Basis.from_euler(Vector3(-1.15, 0.2, 0)), HEAD)
+	await _shot("belt", down, Vector3(-0.35, 1.2, -0.3), Vector3(0.3, 1.2, -0.3), 0.0, 0.0)
+	var pistol := _prop("pistol")
+	var at := _game.world().prop_view(pistol).global_position
+	var away := Vector3(-0.3, 1.25, -0.35)
+	right += Vector3(0.0, 0.0, -0.08)
+	_pose(down, _hand(away, 0.0, 0.0), _hand(at, 0.0, 0.0))
+	await _frames(4)
+	_pose(down, _hand(away, 0.0, 0.0), _hand(at, 0.0, 1.0))
+	await _frames(4)
+	var ahead := Transform3D(Basis.from_euler(Vector3(-0.75, 0.1, 0)), HEAD)
+	for i in 800:
+		var wave := away + Vector3(0, 0.15 * sin(i * 0.3), 0)
+		_pose(ahead, _hand(wave, 0.0, 0.0), _hand(right, 1.0 if i % 60 < 30 else 0.0, 1.0))
+		await _frames(1)
+	_pose(ahead, _hand(away, 0.0, 0.0), _hand(right, 0.0, 1.0))
+	await _frames(10)
+	_game.world().reload()
+	var ticks := 0
+	while _game.world().reloading() and ticks < 240:
+		await _frames(1)
+		ticks += 1
+		if ticks % 8 == 2:
+			_save("reload_%03d" % ticks)
+
+
 ## The first prop of `kind`.
 func _prop(kind: String) -> int:
 	for i in _game.world().prop_count():
@@ -125,6 +156,40 @@ func _gun(prop: int, name: String, head: Transform3D, left: Vector3, right: Vect
 		camera.look_at(gun.global_transform * Vector3(0, -0.015, -0.01))
 		await _frames(3)
 		_save(name + "_" + side)
+	# The hand on it, from the thumb's side and from above.
+	gloves[1].visible = true
+	var hand := gloves[1].global_position
+	for view: Array in [["thumb", Vector3(-0.25, 0.08, -0.02)], ["above", Vector3(-0.08, 0.25, 0.08)]]:
+		camera.global_position = hand + (view[1] as Vector3)
+		camera.look_at(hand + Vector3(0, 0.02, -0.02))
+		await _frames(3)
+		_save("%s_%s" % [name, view[0]])
+	# The same in the left hand, from its thumb's side.
+	_pose(head, _hand(left, 0.0, 0.0), _hand(right, 0.0, 0.0))
+	await _frames(2)
+	_pose(head, _hand(gun.global_position, 0.0, 0.0), _hand(left, 0.0, 0.0))
+	await _frames(1)
+	_pose(head, _hand(gun.global_position, 0.0, 1.0), _hand(left, 0.0, 0.0))
+	await _frames(2)
+	_pose(head, _hand(right, 0.0, 1.0), _hand(left, 0.0, 0.0))
+	if _game.world().prop_info(prop)["state"] == "held_left":
+		await _frames(SETTLE)
+		gloves[0].visible = true
+		gloves[1].visible = false
+		hand = gloves[0].global_position
+		camera.global_position = hand + Vector3(0.25, 0.08, -0.02)
+		camera.look_at(hand + Vector3(0, 0.02, -0.02))
+		await _frames(3)
+		_save(name + "_thumb_left")
+	gloves[0].visible = false
+	_pose(head, _hand(left, 0.0, 0.0), _hand(right, 0.0, 0.0))
+	await _frames(4)
+	_pose(head, _hand(left, 0.0, 0.0), _hand(gun.global_position, 0.0, 0.0))
+	await _frames(4)
+	_pose(head, _hand(left, 0.0, 0.0), _hand(gun.global_position, 0.0, 1.0))
+	await _frames(4)
+	_pose(head, _hand(left, 0.0, 0.0), _hand(right, 0.0, 1.0))
+	await _frames(SETTLE)
 	# A shot, a moment after: the case in the air beside the open slide.
 	camera.global_position = gun.global_transform * (Vector3(0.12, 0.16, 0.34) * off)
 	camera.look_at(gun.global_transform * Vector3(0.03, 0.02, -0.02))

@@ -17,6 +17,7 @@ pub(crate) fn snapshot_input(snapshot: &InputSnapshot, tick_us: u32) -> TickInpu
         aim: float_pose(&Transform3D::new(h.aim_basis(), h.transform.origin)),
         grip_pressed: h.grip_pressed,
         trigger_pressed: h.trigger_pressed,
+        eject_pressed: h.eject,
     };
     tick_input(
         tick_us,

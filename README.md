@@ -38,6 +38,7 @@ Without a headset (`make run` on the Mac) the player rig takes mouse and keyboar
 | Arrow keys (hold) | Moves both hands left, right, up and down |
 | Left / right mouse button (captured) | Right / left trigger |
 | Q / E (hold) | Left / right grip |
+| R | Reloads the pistol you hold: the free hand does it |
 
 Grab the floating mint winding key over the table (Q or E with a hand on it) to start the level; grab it again after a win or a death to restart. The table holds the guns and props; the tunables (time model, guns, props, enemies) are in `tunables.tres`, and the presentation's feel values (telegraph, burst, death flash, sound) in `presentation.tres`, both editable in the editor. `make sounds` writes the sounds in `assets/audio/` from `tools/gen_sounds.py`.
 

@@ -9,7 +9,7 @@
 //!   the wall clock's tick (one every [`TICK_WORLD_US`] of world time, so the ticking slows with
 //!   the world too), the ratchet of an enemy starting to aim or winding up, enemy shots, bursts,
 //!   bullet whizzes. The player's own hand sounds go on Player (their
-//!   gunshots, the empty click, the throw's whoosh), as do the start chime and the death and win
+//!   gunshots, the empty click, reloading, the throw's whoosh), as do the start chime and the death and win
 //!   stings: they are your own actions and the game's answers to them, in real time, so they stay
 //!   crisp while the world around them is muffled and low. The cutoff runs exponentially from
 //!   [`Feel::cutoff_min_hz`] at the slowest time to [`Feel::cutoff_max_hz`] at real time, the
@@ -68,6 +68,9 @@ pub(crate) enum Sound {
     EnemyPistol,
     EnemyShotgun,
     Click,
+    MagazineOut,
+    MagazineIn,
+    Slide,
     Throw,
     Deflect,
     Tick,
@@ -80,13 +83,16 @@ pub(crate) enum Sound {
 }
 
 impl Sound {
-    pub(crate) const ALL: [Self; 15] = [
+    pub(crate) const ALL: [Self; 18] = [
         Self::GunPistol,
         Self::GunShotgun,
         Self::GunSmg,
         Self::EnemyPistol,
         Self::EnemyShotgun,
         Self::Click,
+        Self::MagazineOut,
+        Self::MagazineIn,
+        Self::Slide,
         Self::Throw,
         Self::Deflect,
         Self::Tick,
@@ -111,6 +117,9 @@ impl Sound {
             Self::EnemyPistol => "enemy_pistol",
             Self::EnemyShotgun => "enemy_shotgun",
             Self::Click => "click",
+            Self::MagazineOut => "magazine_out",
+            Self::MagazineIn => "magazine_in",
+            Self::Slide => "slide",
             Self::Throw => "throw",
             Self::Deflect => "deflect",
             Self::Tick => "tick",
@@ -145,6 +154,9 @@ impl Sound {
             | Self::GunShotgun
             | Self::GunSmg
             | Self::Click
+            | Self::MagazineOut
+            | Self::MagazineIn
+            | Self::Slide
             | Self::Throw
             | Self::Deflect => Bus::Player,
             Self::Start | Self::Death | Self::Win => Bus::Ui,

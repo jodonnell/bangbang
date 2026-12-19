@@ -16,6 +16,7 @@
 //! | Arrow keys (hold) | Moves both hands left, right, up and down |
 //! | Left / right mouse button (captured) | Right / left trigger |
 //! | Q / E (hold) | Left / right grip |
+//! | R | Reloads the pistol you hold: the free hand does it |
 //!
 //! The motion here is plain maths on Godot's vector types; `PlayerRig` reads the devices into
 //! [`FlatControls`] (or takes a test's), and [`FlatRig::advance`] does the rest.
@@ -66,6 +67,7 @@ pub(crate) struct FlatControls {
     pub(crate) nudge: Vector2,
     pub(crate) trigger: [bool; 2],
     pub(crate) grip: [bool; 2],
+    pub(crate) reload: bool,
 }
 
 /// The flat rig's state: the view's angles, the head's position and the hands' places by the head.
@@ -146,12 +148,14 @@ impl FlatRig {
                 trigger_pressed: controls.trigger[side],
                 grip: value(controls.grip[side]),
                 grip_pressed: controls.grip[side],
+                eject: false,
             }
         };
         InputSnapshot {
             head,
             head_tracked: true,
             hands: [hand(LEFT), hand(RIGHT)],
+            reload: controls.reload,
         }
     }
 }

@@ -16,7 +16,8 @@
 //! A step runs in three phases:
 //!
 //! 1. **Real time, at the tick's starting world time.** The hands move to their new poses; grips
-//!    grab and release (throws) or press the start object; held props follow their hands;
+//!    grab and release (throws) or press the start object; held props follow their hands; the
+//!    pistol is reloaded (`reload`);
 //!    triggers fire or click; hands and held props punch. Anything that counts as an action (a
 //!    shot, a throw, a punch) is noted.
 //! 2. **The clock.** World time advances by `tick × scale`, with a burst for this tick's actions.
@@ -56,13 +57,16 @@ use crate::enemy::{
 use crate::fixed::{div_round, saturate_i32, Frame, Motion, Vec3, DIR_ONE, US_PER_S};
 use crate::level::{FlowTunables, LevelDesc};
 use crate::prop::{
-    bounce, nearest_in_reach, release_spin, Flight, Hand, Prop, PropShape, PropState, PropTunables,
-    Reach, MAX_PROPS,
+    bounce, nearest_in_reach, release_spin, Flight, Hand, Prop, PropKind, PropShape, PropState,
+    PropTunables, Reach, MAX_PROPS,
 };
+use crate::reload::{Belt, ReloadTunables, BELT_SLOTS, MAGAZINE_GRIP};
 use crate::shape::{sweep_box, sweep_sphere, Aabb, Shape, MAX_SWEEP_MM, SWEEP_ONE};
 use crate::weapon::{
     muzzle, round_velocities, Gun, GunStats, Pull, WeaponTunables, MAX_BURST, MAX_PELLETS,
 };
+
+mod reloading;
 
 /// How many points along a held melee prop punch, from its tip to its other end: 5 on the bat's
 /// 760 mm axis is one every 190 mm, so a foe's head (r 120) or torso (r 180) can't slip between
@@ -78,11 +82,12 @@ const MAX_LIVE_FOES: usize = 1 + ACTIVE_ENEMY_CAPACITY;
 /// the turret, and each active enemy's head and torso (at any level's cap; only the live ones are
 /// swept).
 pub const MAX_TARGETS: usize = 2 + 2 + 1 + 2 * ACTIVE_ENEMY_CAPACITY;
-/// The most events one hand's actions write in a tick: a grab or a release, a shot or a click,
+/// The most events one hand's actions write in a tick: a grab or a release, a shot or a click, its
+/// pistol's magazine dropped, one put in, a slide drawn,
 /// one refusal per pellet, a punch per live foe, and the late rounds of a burst (each a shot plus,
 /// per pellet, a hit or a refusal).
 const EVENTS_PER_HAND: usize =
-    1 + 1 + MAX_PELLETS + MAX_LIVE_FOES + (MAX_BURST - 1) * (1 + MAX_PELLETS);
+    1 + 1 + 3 + MAX_PELLETS + MAX_LIVE_FOES + (MAX_BURST - 1) * (1 + MAX_PELLETS);
 /// The most events one enemy writes in a tick: its spawn, then per transition at most a shot and,
 /// per pellet, a hit or a refusal (other transitions write one event or none).
 const EVENTS_PER_ENEMY: usize = 1 + MAX_ENEMY_STEPS * (1 + MAX_PELLETS);
@@ -155,6 +160,7 @@ pub struct WorldTunables {
     pub props: PropTunables,
     pub guns: WeaponTunables,
     pub enemies: EnemyTunables,
+    pub reload: ReloadTunables,
     pub flow: FlowTunables,
 }
 
@@ -172,6 +178,7 @@ impl Default for WorldTunables {
             props: PropTunables::default(),
             guns: WeaponTunables::default(),
             enemies: EnemyTunables::default(),
+            reload: ReloadTunables::default(),
             flow: FlowTunables::default(),
         }
     }
@@ -191,6 +198,8 @@ pub struct HandInput {
     pub fist: Option<(Vec3, Vec3)>,
     pub grip: bool,
     pub trigger: bool,
+    /// The button that drops a held pistol's magazine.
+    pub eject: bool,
 }
 
 impl Default for HandInput {
@@ -202,6 +211,7 @@ impl Default for HandInput {
             fist: None,
             grip: false,
             trigger: false,
+            eject: false,
         }
     }
 }
@@ -363,6 +373,22 @@ pub enum Event {
     GunFired { hand: Hand, prop: usize },
     /// A held gun's trigger was pulled with no ammo left.
     GunClicked { hand: Hand, prop: usize },
+    /// The pistol in `hand` dropped its magazine, now a falling prop.
+    MagazineDropped {
+        hand: Hand,
+        prop: usize,
+        magazine: usize,
+    },
+    /// `hand` put a magazine into the pistol `prop` in the other hand.
+    MagazineInserted {
+        hand: Hand,
+        prop: usize,
+        magazine: usize,
+    },
+    /// `hand` took hold of the slide of the pistol in the other hand.
+    SlideTaken { hand: Hand, prop: usize },
+    /// `hand` drew that slide: a round is in the chamber.
+    SlideDrawn { hand: Hand, prop: usize },
     /// A flying prop bounced off a level box.
     PropBounced { prop: usize, at: Vec3 },
     /// A flying prop came to rest.
@@ -407,6 +433,12 @@ pub struct HandState {
     /// The buttons as of this tick.
     pub grip: bool,
     pub trigger: bool,
+    eject: bool,
+    /// The slide this hand has hold of: the pistol's prop, and where along the pistol the hand
+    /// took it (mm).
+    pub slide: Option<(usize, i32)>,
+    /// This grip press has done what it was for (a magazine put in): it catches nothing more.
+    spent: bool,
     /// The prop in this hand.
     pub held: Option<usize>,
     /// The held prop, its centre and its axis last tick, for swings with it.
@@ -420,6 +452,14 @@ pub struct HandState {
     /// The held prop's tip speed this tick (mm/s, over `punch_window_us`; 0 with nothing held):
     /// what punches with the prop and deflections are judged by.
     pub swing_mm_s: i32,
+}
+
+impl HandState {
+    /// Whether its magazine button is down.
+    #[must_use]
+    pub fn ejecting(&self) -> bool {
+        self.eject
+    }
 }
 
 /// Everything that lives in world time, and the hands.
@@ -455,6 +495,24 @@ pub struct World {
     target_count: usize,
     /// An action from late in the last tick (an SMG round), for this tick's burst.
     carried_action: bool,
+    /// Where the player's belt is, with the spare magazines.
+    belt: Belt,
+}
+
+/// The most magazines on the belt, as the tunables count them.
+#[allow(clippy::cast_possible_truncation)] // A few.
+const MAX_BELT: u8 = BELT_SLOTS as u8;
+
+/// A full gun of `kind` as an enemy has it.
+fn enemy_gun(kind: PropKind, t: &WorldTunables) -> Gun {
+    let stats = kind.gun().map(|g| *t.guns.stats(g));
+    stats.map_or(Gun::default(), |stats| {
+        let shots = match kind {
+            PropKind::Pistol => t.enemies.pistol_shots,
+            _ => stats.shots,
+        };
+        Gun::new(&GunStats { shots, ..stats })
+    })
 }
 
 /// A placeholder bullet target, for unused slots.
@@ -485,12 +543,25 @@ impl World {
             .filter(|e| e.kind.gun().is_some())
             .count();
         let level_props = level.props.len().min(MAX_PROPS - enemy_guns);
-        let placeholder = Prop::resting(
-            crate::prop::PropKind::Mug,
-            Vec3::ZERO,
-            Vec3::ZERO,
-            Gun::default(),
-        );
+        // A magazine for each pistol and the belt's, as far as they fit.
+        let level_pistols = level.props[..level_props]
+            .iter()
+            .filter(|p| p.kind == PropKind::Pistol)
+            .count();
+        let enemy_pistols = level.enemies[..enemy_count]
+            .iter()
+            .filter(|e| e.kind.gun() == Some(PropKind::Pistol))
+            .count();
+        let tunables = WorldTunables {
+            reload: ReloadTunables {
+                belt_magazines: tunables.reload.belt_magazines.min(MAX_BELT),
+                ..tunables.reload
+            },
+            ..tunables
+        };
+        let magazines = level_pistols + enemy_pistols + usize::from(tunables.reload.belt_magazines);
+        let magazines = magazines.min(MAX_PROPS - enemy_guns - level_props);
+        let placeholder = Prop::resting(PropKind::Mug, Vec3::ZERO, Vec3::ZERO, Gun::default());
         let mut world = Self {
             clock: WorldClock::new(tunables.time),
             bullets: BulletPool::new(
@@ -501,7 +572,7 @@ impl World {
             next_shot_us: 0,
             real_us: 0,
             eyes: Vec3::ZERO,
-            props: vec![placeholder; level_props + enemy_guns].into_boxed_slice(),
+            props: vec![placeholder; level_props + enemy_guns + magazines].into_boxed_slice(),
             level_props,
             hands: [HandState::default(); 2],
             turret_alive: false,
@@ -514,6 +585,7 @@ impl World {
             target_ids: [TargetId::Body(BodyPart::Head); MAX_TARGETS],
             target_count: 0,
             carried_action: false,
+            belt: Belt::new(level.player_spot),
             tunables,
             walls: BoxGrid::new(&level.boxes),
             level,
@@ -532,7 +604,7 @@ impl World {
         self.next_shot_us = t.turret_period_us.into();
         self.real_us = 0;
         self.eyes = Vec3::ZERO;
-        let full = |kind: crate::prop::PropKind| {
+        let full = |kind: PropKind| {
             kind.gun()
                 .map_or(Gun::default(), |g| Gun::new(t.guns.stats(g)))
         };
@@ -549,7 +621,8 @@ impl World {
             let doorway = self.level.doorway_of(spawn);
             let mut gun = None;
             if let Some(kind) = spawn.kind.gun() {
-                let mut p = Prop::resting(kind, doorway, Vec3::new(0, 0, 1), full(kind));
+                let full = enemy_gun(kind, &t);
+                let mut p = Prop::resting(kind, doorway, Vec3::new(0, 0, 1), full);
                 p.state = PropState::Carried { enemy: i };
                 self.props[next_gun] = p;
                 gun = Some(next_gun);
@@ -557,6 +630,8 @@ impl World {
             }
             self.enemies[i] = Enemy::waiting(spawn.kind, gun, doorway);
         }
+        self.belt = Belt::new(self.level.player_spot);
+        self.place_magazines(next_gun);
         self.hands = [HandState::default(); 2];
         self.turret_alive = self.level.turret.is_some();
         self.wave = 0;
@@ -571,6 +646,38 @@ impl World {
         self.target_ids = [TargetId::Body(BodyPart::Head); MAX_TARGETS];
         self.carried_action = false;
         self.rebuild_targets();
+    }
+
+    /// Puts the magazines, the props from `first` on, where they start: one in each pistol, then the
+    /// spare ones, full, on the belt.
+    fn place_magazines(&mut self, first: usize) {
+        let mut next = first;
+        for gun in 0..first {
+            if next < self.props.len() && self.props[gun].kind == PropKind::Pistol {
+                self.props[gun].gun.magazine = Some(next);
+                self.props[next] = Prop {
+                    state: PropState::Loaded { gun },
+                    ..Prop::resting(
+                        PropKind::Magazine,
+                        self.props[gun].pos,
+                        Vec3::new(0, 1, 0),
+                        Gun::default(),
+                    )
+                };
+                next += 1;
+            }
+        }
+        let rounds = Gun {
+            shots_left: self.tunables.guns.pistol.shots,
+            ..Gun::default()
+        };
+        for (slot, p) in self.props[next..].iter_mut().enumerate() {
+            let pos = self.belt.slot(slot);
+            *p = Prop {
+                state: PropState::Belted { slot },
+                ..Prop::resting(PropKind::Magazine, pos, Vec3::new(0, 1, 0), rounds)
+            };
+        }
     }
 
     /// An event buffer big enough that [`World::step`] never grows it.
@@ -598,11 +705,13 @@ impl World {
         for hand in Hand::ALL {
             self.track_hand(hand, &input.poses, &input.hands[hand.index()]);
         }
+        self.wear_belt(input.poses.neck, input.tick_us);
         // Held props first, so a release throws from where the hand is now.
         self.place_held_props();
         for hand in Hand::ALL {
             action |= self.grip(hand, input.hands[hand.index()].grip, start, events);
         }
+        self.reload(&input.hands, events);
         for hand in Hand::ALL {
             action |= self.trigger(hand, input.hands[hand.index()].trigger, start, events);
         }
@@ -682,6 +791,12 @@ impl World {
     #[must_use]
     pub fn props(&self) -> &[Prop] {
         &self.props
+    }
+
+    /// The player's belt.
+    #[must_use]
+    pub fn belt(&self) -> &Belt {
+        &self.belt
     }
 
     #[must_use]
@@ -764,6 +879,7 @@ impl World {
         self.targets[..self.target_count].hash(&mut h);
         self.target_ids[..self.target_count].hash(&mut h);
         self.carried_action.hash(&mut h);
+        self.belt.hash(&mut h);
         h.finish()
     }
 
@@ -809,9 +925,10 @@ impl World {
         let gun = self.enemy_gun_slot(i);
         if let Some(g) = gun {
             let kind = self.props[g].kind;
-            let full = kind
-                .gun()
-                .map_or(Gun::default(), |k| Gun::new(self.tunables.guns.stats(k)));
+            let full = Gun {
+                magazine: self.props[g].gun.magazine,
+                ..enemy_gun(kind, &self.tunables)
+            };
             for hand in &mut self.hands {
                 if hand.held == Some(g) {
                     hand.held = None;
@@ -902,11 +1019,18 @@ impl World {
     fn grip(&mut self, hand: Hand, down: bool, now_us: i64, events: &mut Vec<Event>) -> bool {
         let hs = &mut self.hands[hand.index()];
         let was = std::mem::replace(&mut hs.grip, down);
+        if !down {
+            hs.slide = None;
+            hs.spent = false;
+        }
         match (was, down, hs.held) {
             (false, true, None) => {
                 let pos = hs.frame.pos;
                 if self.phase == Phase::Start && self.start_in_reach(pos) {
                     self.begin(now_us, events);
+                    return false;
+                }
+                if self.take_slide(hand, events) {
                     return false;
                 }
                 let reach = Reach {
@@ -938,6 +1062,7 @@ impl World {
         let grip = match p.kind.gun() {
             Some(g) => self.tunables.guns.stats(g).grip,
             None if p.kind.is_melee() => self.tunables.props.bat_grip,
+            None if p.kind == PropKind::Magazine => MAGAZINE_GRIP,
             None => Vec3::ZERO,
         };
         p.state = PropState::Held { hand, grip };
@@ -957,6 +1082,14 @@ impl World {
             .tracker
             .peak_velocity(t.throw_window_us, t.throw_lookback_us);
         let thrown = peak.length() >= t.throw_min_speed_mm_s;
+        if !thrown && self.props[prop].kind == PropKind::Magazine {
+            if let Some(slot) = self.empty_slot_at(self.props[prop].pos) {
+                self.props[prop].state = PropState::Belted { slot };
+                events.push(Event::Dropped { hand, prop });
+                return false;
+            }
+        }
+        let hs = &mut self.hands[hand.index()];
         let mut velocity = if thrown {
             let up = Vec3::new(0, peak.y.max(0), 0);
             (peak - up).scale(t.throw_boost_permille.into(), 1_000)
@@ -1271,7 +1404,7 @@ impl World {
             let p1 = Vec3::lerp(from, to, k + 1, pieces);
             let hands = Hand::ALL.into_iter().filter_map(|h| {
                 let hs = &self.hands[h.index()];
-                (hs.grip && hs.held.is_none())
+                (hs.grip && hs.held.is_none() && hs.slide.is_none() && !hs.spent)
                     .then(|| sweep_sphere(p0, p1, hs.frame.pos, reach))
                     .flatten()
                     .map(|f| (f, PropContact::Hand(h)))
@@ -1886,6 +2019,8 @@ mod flow_tests;
 
 #[cfg(test)]
 mod melee_tests;
+#[cfg(test)]
+mod reload_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2384,7 +2519,11 @@ mod tests {
     #[test]
     fn the_test_room_has_its_props_resting_on_the_table() {
         let world = World::new(LevelDesc::test_room(), WorldTunables::default());
-        let kinds: Vec<_> = world.props().iter().map(|p| p.kind).collect();
+        // After them, the pistol's magazine and the belt's.
+        let (props, spare) = world.props().split_at(5);
+        assert_eq!(spare.len(), 4);
+        assert!(spare.iter().all(|p| p.kind == PropKind::Magazine));
+        let kinds: Vec<_> = props.iter().map(|p| p.kind).collect();
         assert_eq!(
             kinds,
             [
@@ -2396,7 +2535,7 @@ mod tests {
             ]
         );
         let t = world.tunables().props;
-        for p in world.props() {
+        for p in props {
             assert_eq!(p.state, PropState::Resting);
             assert_eq!(p.pos.y - t.shape(p.kind).radius_mm, TABLE_TOP_MM, "{p:?}");
             if let Some(g) = p.kind.gun() {
@@ -2769,16 +2908,16 @@ mod tests {
         rig.hands[RIGHT].trigger = true;
         let events = rig.hold(&mut world, 200);
         assert_eq!(count(&events, |e| matches!(e, Event::GunFired { .. })), 1);
-        assert_eq!(world.props()[0].gun.shots_left, 4);
+        assert_eq!(world.props()[0].gun.shots_left, 7);
     }
 
     #[test]
-    fn a_pistol_fires_five_times_then_clicks() {
+    fn a_pistol_fires_eight_times_then_clicks() {
         let hand = Vec3::new(250, 1_100, -300);
         let (mut world, mut rig) = armed(PropKind::Pistol, real_time(), hand, AHEAD);
         // A pull every 30 ticks (250 ms at real time): past the 150 ms cooldown.
-        let log = pull_repeatedly(&mut world, &mut rig, 30, 30 * 7);
-        assert_eq!(fired(&log).len(), 5);
+        let log = pull_repeatedly(&mut world, &mut rig, 30, 30 * 10);
+        assert_eq!(fired(&log).len(), 8);
         let clicks = count(&log.iter().map(|(_, e)| *e).collect::<Vec<_>>(), |e| {
             matches!(e, Event::GunClicked { .. })
         });

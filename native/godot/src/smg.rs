@@ -2,9 +2,6 @@
 //! brass knob on top that runs back and forth with the bolt, walnut under the barrel and on the
 //! handle, three wheels in its left side, and a winding key at its back, where the player sees it
 //! most. Built with `gunsmith.rs`.
-//!
-//! The magazine is cut open down its sides: the cartridges in it are the rounds left, and one goes
-//! with each round fired.
 
 use game_core::fixed::Vec3;
 use game_core::weapon::GunStats;
@@ -33,10 +30,6 @@ const WHEELS: [((f32, f32), f32, u32); 3] = [
     ((0.0478, -0.0010), 0.0078, 12),
 ];
 const TRIGGER_PIVOT: (f32, f32) = (-0.0370, -0.0270);
-/// The most cartridges that can be seen in the magazine, and the space each has.
-const SEEN: u8 = 10;
-const PITCH: f32 = 0.0088;
-
 /// The box's cross-section (x right, y up from the bore), `trim` less all round; with `port`, cut
 /// open on the right.
 fn section(trim: f32, port: bool) -> Vec<Vector2> {
@@ -417,8 +410,8 @@ fn handle(m: &mut Maker, hand: (f32, f32)) {
         (f + 0.0200, -0.0330, 0.0060),
         (-0.0060, -0.0330, 0.0030),
         (-0.0030, LOW + 0.0010, 0.0),
-        (f - 0.0400, LOW + 0.0010, 0.0),
-        (f - 0.0360, -0.0320, 0.0050),
+        (f - 0.0250, LOW + 0.0010, 0.0),
+        (f - 0.0220, -0.0310, 0.0040),
         (f - 0.0190, -0.0400, 0.0080),
         (f - 0.0175, y + 0.0050, 0.0100),
     ];
@@ -492,14 +485,11 @@ fn handle(m: &mut Maker, hand: (f32, f32)) {
     );
 }
 
-/// The magazine below the handle, cut open on both sides over `rounds` cartridges.
-fn magazine(m: &mut Maker, hand: (f32, f32), rounds: u8) {
+/// The magazine below the handle: plain steel, two ribs pressed into each side, a brass floor.
+fn magazine(m: &mut Maker, hand: (f32, f32)) {
     m.part(Part::Still, (0.0, 0.0));
     let (f, top) = (hand.0, hand.1 - 0.0480);
-    let rounds = rounds.min(SEEN);
-    let slot_top = top - 0.0065;
-    let slot_low = slot_top - PITCH * f32::from(rounds) - 0.0010;
-    let low = slot_low - 0.0050;
+    let low = top - 0.0700;
     let block = |half: f32, from: f32, to: f32, cut: f32| {
         [
             (f - half, from, cut),
@@ -511,51 +501,32 @@ fn magazine(m: &mut Maker, hand: (f32, f32), rounds: u8) {
     m.plate(
         &block(0.0155, low, top, 0.0015),
         (0.0096, -0.0096),
-        0.0012,
+        0.0018,
         look::GUN_SLIDE,
     );
+    for way in [-1.0_f32, 1.0] {
+        for along in [-0.0060, 0.0060] {
+            let rib = [
+                (f + along - 0.0020, low + 0.0080, 0.0019),
+                (f + along + 0.0020, low + 0.0080, 0.0019),
+                (f + along + 0.0020, top - 0.0060, 0.0019),
+                (f + along - 0.0020, top - 0.0060, 0.0019),
+            ];
+            let (inner, outer) = (0.0090, 0.0106);
+            let ends = if way > 0.0 {
+                (outer, inner)
+            } else {
+                (-inner, -outer)
+            };
+            m.plate(&rib, ends, 0.0008, look::GUN_SLIDE);
+        }
+    }
     m.plate(
         &block(0.0180, low - 0.0045, low + 0.0005, 0.0012),
         (0.0115, -0.0115),
         0.0010,
         look::BRASS,
     );
-    let along = m.along();
-    for way in [-1.0_f32, 1.0] {
-        m.part(Part::Still, (0.0, 0.0));
-        let x = way * 0.0096;
-        m.plate(
-            &block(0.0122, slot_low, slot_top, 0.0030),
-            (x + 0.0002, x - 0.0002),
-            0.0,
-            look::BORE,
-        );
-        for i in 0..rounds {
-            // The lowest goes first: the spring pushes the rest up.
-            m.part(Part::Round, (f32::from(rounds - i), 0.0));
-            let y = slot_top - 0.0005 - PITCH * (f32::from(i) + 0.5);
-            let t = Transform3D::new(Basis::IDENTITY, Vector3::new(way * 0.0072, m.bore + y, -f));
-            m.add(Finish::Steel, along, |b| {
-                b.lathe(
-                    &[
-                        (0.0112, 0.0),
-                        (0.0112, 0.0039),
-                        (-0.0020, 0.0039),
-                        (-0.0030, 0.0033),
-                    ],
-                    8,
-                    t,
-                    look::BRASS,
-                );
-                b.lathe(
-                    &[(-0.0030, 0.0033), (-0.0075, 0.0026), (-0.0108, 0.0)],
-                    8,
-                    t,
-                    look::COPPER,
-                );
-            });
-        }
-    }
 }
 
 /// The SMG, for `gunsmith::Style::material`. Load time only.
@@ -571,7 +542,7 @@ pub(crate) fn build(s: &GunStats) -> MeshBuilder {
     key(&mut m);
     forend(&mut m);
     handle(&mut m, hand);
-    magazine(&mut m, hand, s.shots.saturating_mul(s.burst));
+    magazine(&mut m, hand);
     // Shade where parts meet: under the box, and under everything.
     let bore = muzzle.y;
     m.b.shade(|p, n| {
